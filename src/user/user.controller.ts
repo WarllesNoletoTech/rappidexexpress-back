@@ -14,6 +14,7 @@ import {
 } from '@nestjs/common';
 import { ApiOperation, ApiResponse } from '@nestjs/swagger';
 
+import { UpdateMenuFlowIntegrationDto } from './dto/menu-flow-integration.dto';
 import { UserService } from './user.service';
 import { JwtAuthGuard } from '../authenticator/guards/jwt-auth.guard';
 import { User } from '../shared/decorators';
@@ -81,6 +82,13 @@ export class UserController {
       );
       throw error;
     }
+  }
+
+  @Patch(':user/menuflow-integration')
+  @UseGuards(JwtAuthGuard)
+  async updateMenuFlowIntegration(@Param() param: UserParamsDto, @User() user: UserRequest, @Body() data: UpdateMenuFlowIntegrationDto) {
+    if (!onlyForAdmin(user.type)) throw new UnauthorizedException('Você não tem permissão para esse recurso.');
+    return this.userService.updateMenuFlowIntegration(param.user, data, user);
   }
 
   @Put(':user')

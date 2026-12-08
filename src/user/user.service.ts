@@ -27,6 +27,7 @@ import {
 import { StatusDelivery, UserType } from '../shared/constants/enums.constants';
 import { UserRequest } from '../shared/interfaces';
 import { addHours } from 'date-fns';
+import { UpdateMenuFlowIntegrationDto } from './dto/menu-flow-integration.dto';
 import { IfoodImportService } from '../ifood/ifood-import.service';
 
 type MotoboyDeliverySummary = {
@@ -104,7 +105,7 @@ export class UserService {
         ifoodOrdersUsed: Number(data.ifoodOrdersUsed || 0),
         ifoodOrdersAvailable: Number(data.ifoodOrdersAvailable || 0),
         menuFlowEnabled,
-        menuFlowCompanyId,
+        menuFlowCompanyId: menuFlowCompanyId || null,
         isActive: true,
         createdAt: addHours(new Date(), -3),
         updatedAt: addHours(new Date(), -3),
@@ -196,6 +197,32 @@ export class UserService {
     return ListUsersResult.fromEntities(users, users.length, queryParams.page);
   }
 
+  async updateMenuFlowIntegration(userId: string, data: UpdateMenuFlowIntegrationDto, requestUser: UserRequest) {
+    const requester = await this.findUserOrFail(requestUser.id);
+    if (![UserType.ADMIN, UserType.SUPERADMIN].includes(requester.type)) throw new UnauthorizedException('Acesso restrito à administração.');
+    const company = await this.findUserOrFail(userId);
+    this.ensureCityAccess(requester, company.cityId);
+    if (![UserType.SHOPKEEPER, UserType.SHOPKEEPERADMIN].includes(company.type)) throw new BadRequestException('Selecione um estabelecimento.');
+    const id = String(data.menuFlowCompanyId ?? company.menuFlowCompanyId ?? '').trim();
+    if ((data.menuFlowEnabled || id) && !/^[a-fA-F0-9]{24}$/.test(id)) throw new BadRequestException('Informe o ID válido do estabelecimento no Menu Flow.');
+    const normalized = id.toLowerCase();
+    if (normalized) {
+      const existing = await this.userRepository.findOneBy({ menuFlowCompanyId: normalized } as any);
+      if (existing && existing.id !== company.id) throw new BadRequestException('Este ID Menu Flow já está vinculado a outra empresa.');
+    }
+    try {
+      const result = await this.userRepository.updateOne({ id: company.id } as any, {
+        $set: { menuFlowEnabled: data.menuFlowEnabled, updatedAt: addHours(new Date(), -3), ...(normalized ? { menuFlowCompanyId: normalized } : {}) },
+        ...(!normalized ? { $unset: { menuFlowCompanyId: '' } } : {}),
+      } as any);
+      if (!result.matchedCount) throw new BadRequestException('Empresa não encontrada.');
+    } catch (error: any) {
+      if (error?.code === 11000) throw new BadRequestException('Este ID Menu Flow já está vinculado a outra empresa.');
+      throw error;
+    }
+    return UserResult.fromEntity(await this.findUserOrFail(company.id));
+  }
+
   async updateUser(
     data: UpdateUserDto,
     userId: string,
@@ -275,7 +302,7 @@ export class UserService {
         ifoodOrdersAvailable:
           data.ifoodOrdersAvailable ?? userToUpdate.ifoodOrdersAvailable ?? 0,
         menuFlowEnabled,
-        menuFlowCompanyId,
+        menuFlowCompanyId: menuFlowCompanyId || null,
         updatedAt: addHours(new Date(), -3),
       });
 

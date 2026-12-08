@@ -158,7 +158,8 @@ export class IfoodImportService {
         deliveryDto.ifoodMerchantId = realMerchantId;
         deliveryDto.ifoodMerchantName = order?.merchant?.name ?? '';
 
-        const createdDelivery = await this.deliveryService.createDelivery(
+        const savedDelivery = await this.deliveryService.findImportedIfoodDelivery(orderId, realMerchantId);
+        const createdDelivery = savedDelivery || await this.deliveryService.createDelivery(
           deliveryDto,
           {
             id: targetShopkeeperId,
@@ -184,6 +185,12 @@ export class IfoodImportService {
           shopkeeperId: targetShopkeeperId,
         });
 
+        // Reconcile terminal events received between readiness and link creation.
+        const terminalEvents = await this.ifoodEventService.findByOrderId(orderId);
+        const canceled = terminalEvents.find(e => e.code === 'CAN' || e.fullCode === 'CANCELLED');
+        const concluded = terminalEvents.find(e => e.code === 'CON' || e.fullCode === 'CONCLUDED');
+        if (canceled) await this.deliveryService.cancelDeliveryFromIfood(orderId, canceled);
+        else if (concluded) await this.deliveryService.finishDeliveryFromIfood(orderId, concluded);
         this.logger.log(
           `iFood: vínculo criado com sucesso | merchantId=${realMerchantId || merchantId || 'n/a'} orderId=${orderId} displayId=${order?.displayId ?? ''}`,
         );

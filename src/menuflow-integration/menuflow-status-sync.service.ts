@@ -76,7 +76,8 @@ export class MenuFlowStatusSyncService
       return;
     }
 
-    const updatedAt = delivery.updatedAt || new Date();
+    // Rappidex persists local wall-clock timestamps shifted by -3h; Menu Flow expects UTC.
+    const updatedAt = delivery.updatedAt ? new Date(new Date(delivery.updatedAt).getTime() + 3 * 60 * 60 * 1000) : new Date();
     const eventId = `${delivery.id}:${delivery.status}:${new Date(updatedAt).getTime()}`;
 
     try {

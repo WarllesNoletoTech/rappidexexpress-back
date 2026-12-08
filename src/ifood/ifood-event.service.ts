@@ -14,6 +14,8 @@ export class IfoodEventService implements OnModuleInit {
 
   async onModuleInit() {
     try {
+      await this.ifoodEventRepository.createCollectionIndex({ processingPending: 1, processedAt: 1 }, {name: 'IDX_IFOOD_PENDING_PROCESSING'});
+      await this.ifoodEventRepository.createCollectionIndex({ eventId: 1 }, { unique: true });
       await this.ifoodEventRepository.createCollectionIndex(
         { acknowledged: 1 },
         {},
@@ -68,6 +70,30 @@ export class IfoodEventService implements OnModuleInit {
     });
 
     return Array.isArray(events) ? events : [];
+  }
+
+  async receive(event: any, source: 'POLLING' | 'WEBHOOK_VERIFIED') {
+    const eventId = String(event?.id || '').trim();
+    if (!eventId) return;
+    try {
+      await this.ifoodEventRepository.updateOne({ eventId }, { $setOnInsert: {
+        eventId, orderId: event.orderId ?? '', merchantId: event.merchantId ?? '',
+        code: event.code ?? '', fullCode: event.fullCode ?? '', salesChannel: event.salesChannel ?? '',
+        createdAt: event.createdAt ?? '', verifiedSource: source, processedAt: new Date(),
+        acknowledged: source === 'WEBHOOK_VERIFIED', processingPending: true,
+      } } as any, { upsert: true });
+    } catch (error: any) {
+      if (error?.code !== 11000 || !await this.findByEventId(eventId)) throw error;
+    }
+  }
+
+  async pendingProcessing() {
+    return this.ifoodEventRepository.find({ where: { processingPending: true } as any,
+      order: { processedAt: 'ASC' }, take: 500 });
+  }
+
+  async completeProcessing(eventId: string) {
+    await this.ifoodEventRepository.updateOne({ eventId }, { $set: { processingPending: false } } as any);
   }
 
   async markAsProcessed(

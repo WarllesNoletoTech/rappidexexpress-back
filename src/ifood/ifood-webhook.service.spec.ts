@@ -1,72 +1,17 @@
-jest.mock('../delivery/delivery.service', () => ({
-  DeliveryService: class DeliveryServiceMock {},
-}));
-
+jest.mock('../delivery/delivery.service', () => ({ DeliveryService: class DeliveryServiceMock {} }));
 import { IfoodWebhookService } from './ifood-webhook.service';
-
 describe('IfoodWebhookService', () => {
-  const buildService = () => {
-    const ifoodEventService = {
-      findByEventId: jest.fn().mockResolvedValue(null),
-      markAsProcessed: jest.fn().mockResolvedValue(undefined),
-    } as any;
-
-    const ifoodImportService = {
-      importFromEvents: jest.fn().mockResolvedValue(undefined),
-    } as any;
-
-    const deliveryService = {
-      updateExternalIfoodStatus: jest.fn().mockResolvedValue(undefined),
-      cancelDeliveryFromIfood: jest.fn().mockResolvedValue(undefined),
-      handleIfoodCancellationRequestFailed: jest
-        .fn()
-        .mockResolvedValue(undefined),
-      finishDeliveryFromIfood: jest.fn().mockResolvedValue(undefined),
-    } as any;
-
-    const service = new IfoodWebhookService(
-      ifoodEventService,
-      ifoodImportService,
-      deliveryService,
-    );
-
-    return {
-      service,
-      ifoodEventService,
-      ifoodImportService,
-      deliveryService,
-    };
-  };
-
-  it('deve persistir evento novo do webhook como acknowledged', async () => {
-    const { service, ifoodEventService, ifoodImportService } = buildService();
-
-    service.enqueueIncomingEvents([
-      { id: 'evt-1', orderId: 'order-1', fullCode: 'READY_TO_PICKUP' },
-    ]);
-
-    await (service as any).processingQueue;
-
-    expect(ifoodEventService.markAsProcessed).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'evt-1' }),
-      true,
-      'WEBHOOK_VERIFIED',
-    );
-    expect(ifoodImportService.importFromEvents).toHaveBeenCalledWith(
-      expect.arrayContaining([expect.objectContaining({ id: 'evt-1' })]),
-    );
+  it('persiste antes de retornar do webhook', async () => {
+    const events = {receive: jest.fn().mockResolvedValue(undefined), pendingProcessing: jest.fn().mockResolvedValue([])};
+    const service = new IfoodWebhookService(events as any, {importFromEvents: jest.fn()} as any, {} as any);
+    await service.enqueueIncomingEvents([{id:'evt',orderId:'ord'}]);
+    expect(events.receive).toHaveBeenCalledWith({id:'evt',orderId:'ord'},'WEBHOOK_VERIFIED');
   });
-
-  it('não deve reprocessar evento duplicado', async () => {
-    const { service, ifoodEventService, ifoodImportService } = buildService();
-
-    ifoodEventService.findByEventId.mockResolvedValueOnce({ eventId: 'evt-dup' });
-
-    service.enqueueIncomingEvents([{ id: 'evt-dup', orderId: 'order-2' }]);
-
-    await (service as any).processingQueue;
-
-    expect(ifoodEventService.markAsProcessed).not.toHaveBeenCalled();
-    expect(ifoodImportService.importFromEvents).not.toHaveBeenCalled();
+  it('mantém cancelamento pendente se o processamento falhar', async () => {
+    const events = {pendingProcessing: jest.fn().mockResolvedValue([{eventId:'evt',orderId:'ord',code:'CAN'}]),completeProcessing:jest.fn()};
+    const delivery = {updateExternalIfoodStatus: jest.fn(),cancelDeliveryFromIfood:jest.fn().mockRejectedValueOnce(new Error('falha')).mockResolvedValueOnce(undefined)};
+    const service = new IfoodWebhookService(events as any,{importFromEvents:jest.fn()} as any,delivery as any);
+    await service.drain(); expect(events.completeProcessing).not.toHaveBeenCalled();
+    await service.drain(); expect(events.completeProcessing).toHaveBeenCalledWith('evt');
   });
 });

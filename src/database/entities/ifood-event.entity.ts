@@ -35,6 +35,9 @@ export class IfoodEventEntity {
   @Column()
   processedAt: Date;
 
+  @Column({ nullable: true })
+  processingPending?: boolean;
+
   @Column({ default: false })
   acknowledged: boolean;
 }

@@ -195,6 +195,7 @@ describe('DeliveryService', () => {
       id: 'delivery-1', status: StatusDelivery.AWAITING_CODE, isActive: true,
       establishment: { id: 'shop-1', cityId: 'city-1' },
       motoboy: { id: 'motoboy-1' },
+      motoboyDeliveryFee: 7, establishmentDeliveryCharge: 10, feeResolutionStatus: 'FIXED',
     };
     const prepare = () => {
       userRepository.findOneBy.mockResolvedValue(superAdmin);

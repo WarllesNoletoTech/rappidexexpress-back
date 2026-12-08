@@ -14,7 +14,7 @@ export class IfoodWebhookController {
 
   @Post('webhook')
   @HttpCode(202)
-  receiveWebhook(
+  async receiveWebhook(
     @Body() body: any,
     @Req() request: RawBodyRequest<Request>,
     @Headers('x-ifood-signature') signature?: string,
@@ -25,7 +25,7 @@ export class IfoodWebhookController {
 
     const events = this.extractEvents(body);
 
-    this.ifoodWebhookService.enqueueIncomingEvents(events);
+    await this.ifoodWebhookService.enqueueIncomingEvents(events);
 
     this.logger.log(
       `Webhook do iFood recebido com sucesso. Eventos no payload: ${events.length}.`,

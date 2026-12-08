@@ -960,11 +960,11 @@ export class DeliveryService implements OnModuleInit {
 
       return {
         ...delivery,
-        isIfoodOrder: Boolean(ifoodLink),
-        ifoodOrderId: ifoodLink?.ifoodOrderId ?? null,
-        ifoodDisplayId: ifoodLink?.ifoodDisplayId ?? null,
-        ifoodMerchantId: ifoodLink?.merchantId ?? null,
-        ifoodMerchantName: ifoodLink?.merchantName ?? null,
+        isIfoodOrder: Boolean(ifoodLink || delivery.ifoodOrderId),
+        ifoodOrderId: ifoodLink?.ifoodOrderId ?? delivery.ifoodOrderId ?? null,
+        ifoodDisplayId: ifoodLink?.ifoodDisplayId ?? delivery.ifoodDisplayId ?? null,
+        ifoodMerchantId: ifoodLink?.merchantId ?? delivery.ifoodMerchantId ?? null,
+        ifoodMerchantName: ifoodLink?.merchantName ?? delivery.ifoodMerchantName ?? null,
       };
     });
 
@@ -1108,7 +1108,7 @@ export class DeliveryService implements OnModuleInit {
       // Em pedidos RESOLVED (bairro), nunca usar valores atuais como substitutos.
       const hasSnapshotPayout = {$ne:[{$ifNull:['$motoboyDeliveryFee',null]},null]};
       const eligibleForLegacyPayout = {$or:[
-        {$eq:['$feeResolutionStatus','FIXED']},
+        {$and:[{$eq:['$feeResolutionStatus','FIXED']},{$eq:[{$ifNull:['$ifoodOrderId',null]},null]}]},
         {$and:[{$eq:[{$ifNull:['$feeResolutionStatus',null]},null]},legacyFixed]},
       ]};
       const payoutKnownExpression = {$cond:[
@@ -1351,6 +1351,28 @@ export class DeliveryService implements OnModuleInit {
       deliveryFinded.establishment?.cityId ?? userFinded.cityId,
     );
 
+    if (deliveryFinded.ifoodOrderId && (!deliveryFinded.isActive || [StatusDelivery.CANCELED, StatusDelivery.FINISHED].includes(deliveryFinded.status))) {
+      throw new BadRequestException('Entrega encerrada não pode ser alterada.');
+    }
+    if (userFinded.type === UserType.MOTOBOY && deliveryFinded.ifoodOrderId) {
+      const next = deliveryData.status;
+      const allowed: Partial<Record<StatusDelivery, StatusDelivery[]>> = {
+        [StatusDelivery.PENDING]: [StatusDelivery.ONCOURSE],
+        [StatusDelivery.ONCOURSE]: [StatusDelivery.ARRIVED_AT_STORE],
+        [StatusDelivery.ARRIVED_AT_STORE]: [StatusDelivery.COLLECTED],
+        [StatusDelivery.COLLECTED]: [StatusDelivery.ARRIVED_AT_DESTINATION],
+        [StatusDelivery.ARRIVED_AT_DESTINATION]: [StatusDelivery.FINISHED, StatusDelivery.AWAITING_CODE],
+        [StatusDelivery.AWAITING_CODE]: [StatusDelivery.FINISHED],
+      };
+      if (next && next !== deliveryFinded.status && !allowed[deliveryFinded.status]?.includes(next))
+        throw new BadRequestException('Etapa inválida para entrega iFood.');
+      if (!deliveryFinded.motoboy?.id && (next !== StatusDelivery.ONCOURSE || deliveryData.motoboyId !== userFinded.id))
+        throw new BadRequestException('Aceite explicitamente a entrega antes de avançar.');
+    }
+    if (deliveryFinded.ifoodOrderId && deliveryData.status === StatusDelivery.FINISHED &&
+      (!deliveryFinded.motoboy?.id || !this.hasValidIfoodPayout(deliveryFinded))) {
+      throw new BadRequestException('Regularize o entregador e o repasse da entrega iFood antes de finalizar.');
+    }
     let establishmentFinded;
     let motoboyFinded;
     const normalizedMotoboyId = this.normalizeMotoboyId(deliveryData.motoboyId);
@@ -1562,6 +1584,7 @@ export class DeliveryService implements OnModuleInit {
           ...changedDelivery,
           updatedAt: addHours(new Date(), -3),
         },
+        false, deliveryFinded,
       );
 
       this.ordersGateway.emitDeliveryUpdated(
@@ -1650,6 +1673,7 @@ export class DeliveryService implements OnModuleInit {
           },
           isShopkeeperUser &&
             (Boolean(deliveryData.status) || deliveryData.motoboyId !== undefined),
+          deliveryFinded,
         );
       } catch (error: any) {
         if (error instanceof ConflictException || error instanceof ForbiddenException) {
@@ -1673,6 +1697,9 @@ export class DeliveryService implements OnModuleInit {
       }
     }
 
+    if (deliveryFinded.motoboy?.id !== deliveryUpdated.motoboy?.id) {
+      this.logger.warn(`ATRIBUICAO_ENTREGA deliveryId=${deliveryId} actor=${userFinded.id} role=${userFinded.type} before=${deliveryFinded.motoboy?.id || '-'} after=${deliveryUpdated.motoboy?.id || '-'} status=${deliveryUpdated.status}`);
+    }
     this.ordersGateway.emitDeliveryUpdated(
       DeliveryResult.fromEntity(deliveryUpdated),
       deliveryUpdated.establishment?.cityId ??
@@ -1830,7 +1857,7 @@ export class DeliveryService implements OnModuleInit {
     const regionCity = await this.findCityEntityById(establishment.cityId);
     // A integração externa não deve deixar de receber pedidos por cadastro legado da cidade.
     const pricingSnapshot = regionCity
-      ? this.regionsService.calculate(regionCity, establishment, addressNeighborhood)
+      ? this.regionsService.calculate(regionCity, establishment, addressNeighborhood, Boolean(ifoodOrderId))
       : {feeResolutionStatus: 'PENDING' as const};
     // Não interromper a recepção de pedidos externos (iFood/Menu Flow) sem bairro.
     // Pedidos manuais no modo por bairro exigem tarifa ativa configurada.
@@ -2136,53 +2163,25 @@ export class DeliveryService implements OnModuleInit {
     return { status: 200, message: 'Entrega apagada com sucesso!' };
   }
 
+  async findImportedIfoodDelivery(orderId: string, merchantId: string) {
+    return this.deliveryRepository.findOne({ where: { ifoodOrderId: orderId, ifoodMerchantId: merchantId } as any });
+  }
+
   async cancelDeliveryFromIfood(orderId: string, event?: any) {
-    const ifoodLink =
-      await this.ifoodOrderLinkService.findByIfoodOrderId(orderId);
-
-    if (!ifoodLink) {
-      return;
-    }
-
-    const deliveryFinded = await this.deliveryRepository.findOne({
-      where: {
-        id: ifoodLink.deliveryId,
-      },
-      relations: { establishment: true },
-    });
-
-    if (!deliveryFinded || !deliveryFinded.isActive) {
-      return;
-    }
-
-    const ifoodCancellationCode = event?.fullCode || event?.code || 'CANCELLED';
-    const ifoodCancellationNote = `Cancelamento iFood: ${ifoodCancellationCode} | OrderId: ${orderId}`;
-    const nextObservation = deliveryFinded.observation
-      ? `${deliveryFinded.observation} | ${ifoodCancellationNote}`
-      : ifoodCancellationNote;
-
-    await this.deliveryRepository.save({
-      ...deliveryFinded,
-      status: StatusDelivery.CANCELED,
-      isActive: false,
-      observation: nextObservation,
-      updatedAt: addHours(new Date(), -3),
-    });
-
-    await this.refundCreditForCanceledDelivery(
-      deliveryFinded,
-      'Crédito estornado por cancelamento recebido do iFood.',
-      orderId,
-    );
-
-    this.ordersGateway.emitDeliveryDeleted(
-      deliveryFinded.id,
-      deliveryFinded.establishment?.cityId,
-    );
-
-    this.logger.warn(
-      `Entrega ${deliveryFinded.id} cancelada no Rappidex por evento ${event?.fullCode || event?.code || 'CANCELLED'} do iFood. OrderId: ${orderId}`,
-    );
+    const link = await this.ifoodOrderLinkService.findByIfoodOrderId(orderId, event?.merchantId || undefined);
+    const delivery = await this.deliveryRepository.findOne({ where: link ? { id: link.deliveryId } : { ifoodOrderId: orderId, ...(event?.merchantId ? { ifoodMerchantId: event.merchantId } : {}) } as any });
+    if (!delivery) return; // evento persistido impede importação posterior
+    if (delivery.status === StatusDelivery.CANCELED) return;
+    const code = event?.fullCode || event?.code || 'CANCELLED';
+    const result = await this.deliveryRepository.updateOne({ id: delivery.id, status: delivery.status, isActive: delivery.isActive } as any,
+      { $set: { status: StatusDelivery.CANCELED, isActive: false, ifoodStatus: code, externalStatus: code,
+        logisticsStatus: code, updatedAt: addHours(new Date(), -3),
+        observation: [delivery.observation, `Cancelamento iFood: ${code} | OrderId: ${orderId}`].filter(Boolean).join(' | ') } } as any);
+    if (!result.modifiedCount) throw new ConflictException('Entrega mudou durante cancelamento iFood.');
+    const updated = await this.deliveryRepository.findOneByOrFail({ id: delivery.id });
+    this.ordersGateway.emitDeliveryUpdated(DeliveryResult.fromEntity(updated), updated.establishment?.cityId);
+    try { await this.refundCreditForCanceledDelivery(delivery, 'Crédito estornado por cancelamento recebido do iFood.', orderId); }
+    catch (error: any) { this.logger.error(`ESTORNO_IFOOD_PENDENTE orderId=${orderId} deliveryId=${delivery.id}: ${error?.message || error}`); }
   }
 
   async handleIfoodCancellationRequestFailed(orderId: string, event?: any) {
@@ -2203,16 +2202,9 @@ export class DeliveryService implements OnModuleInit {
       ? `${delivery.observation} | ${failureNote}`
       : failureNote;
 
-    await this.deliveryRepository.save(
-      this.buildPersistableDelivery({
-        ...delivery,
-        ifoodStatus: ifoodFailureCode,
-        externalStatus: ifoodFailureCode,
-        logisticsStatus: ifoodFailureCode,
-        observation: nextObservation,
-        updatedAt: addHours(new Date(), -3),
-      }),
-    );
+    await this.deliveryRepository.updateOne({ id: delivery.id, isActive: true, status: delivery.status } as any,
+      { $set: { ifoodStatus: ifoodFailureCode, externalStatus: ifoodFailureCode, logisticsStatus: ifoodFailureCode,
+        observation: nextObservation, updatedAt: addHours(new Date(), -3) } } as any);
 
     this.logger.error(
       `iFood recusou/falhou o cancelamento. DeliveryId: ${delivery.id}. OrderId: ${orderId}. Event: ${ifoodFailureCode}. A entrega foi mantida para rastreabilidade.`,
@@ -2249,12 +2241,15 @@ export class DeliveryService implements OnModuleInit {
     if (delivery.status === StatusDelivery.FINISHED) {
       return DeliveryResult.fromEntity(delivery);
     }
-    if (delivery.status !== StatusDelivery.AWAITING_CODE) {
+    if (delivery.status === StatusDelivery.CANCELED || (delivery.status !== StatusDelivery.AWAITING_CODE && !['CON','CONCLUDED'].includes(delivery.ifoodStatus))) {
       throw new BadRequestException(
-        'Esta ação é permitida apenas para entregas iFood aguardando código.',
+        'Esta ação exige entrega aguardando código ou conclusão registrada pelo iFood.',
       );
     }
 
+    if (!delivery.motoboy?.id || !this.hasValidIfoodPayout(delivery)) {
+      throw new BadRequestException('Regularize o entregador e o repasse antes de finalizar.');
+    }
     const link = await this.ifoodOrderLinkService.findByDeliveryId(deliveryId);
     const ifoodOrderId = String(link?.ifoodOrderId || '').trim();
     if (!ifoodOrderId) {
@@ -2271,7 +2266,8 @@ export class DeliveryService implements OnModuleInit {
       {
         id: deliveryId,
         isActive: true,
-        status: StatusDelivery.AWAITING_CODE,
+        status: delivery.status,
+        'motoboy.id': delivery.motoboy.id,
       } as any,
       {
         $set: {
@@ -2328,44 +2324,28 @@ export class DeliveryService implements OnModuleInit {
     return DeliveryResult.fromEntity(updated);
   }
 
+  private hasValidIfoodPayout(delivery: DeliveryEntity) {
+    const payout = delivery.motoboyDeliveryFee;
+    const charge = delivery.establishmentDeliveryCharge;
+    return typeof payout === 'number' && Number.isFinite(payout) && payout >= 0 &&
+      typeof charge === 'number' && Number.isFinite(charge) && charge >= payout && delivery.feeResolutionStatus !== 'PENDING';
+  }
+
   async finishDeliveryFromIfood(orderId: string, event?: any) {
-    const ifoodLink =
-      await this.ifoodOrderLinkService.findByIfoodOrderId(orderId);
-
-    if (!ifoodLink) {
-      return;
-    }
-
-    const deliveryFinded = await this.deliveryRepository.findOne({
-      where: {
-        id: ifoodLink.deliveryId,
-      },
-      relations: { establishment: true },
-    });
-
-    if (!deliveryFinded || !deliveryFinded.isActive) {
-      return;
-    }
-
-    if (deliveryFinded.status === StatusDelivery.FINISHED) {
-      return;
-    }
-
-    const deliveryUpdated = await this.deliveryRepository.save({
-      ...deliveryFinded,
-      status: StatusDelivery.FINISHED,
-      finishedAt: addHours(new Date(), -3),
-      updatedAt: addHours(new Date(), -3),
-    });
-
-    this.ordersGateway.emitDeliveryUpdated(
-      DeliveryResult.fromEntity(deliveryUpdated),
-      deliveryUpdated.establishment?.cityId,
-    );
-
-    this.logger.log(
-      `Entrega ${deliveryFinded.id} finalizada no Rappidex por evento ${event?.fullCode || event?.code || 'CONCLUDED'} do iFood. OrderId: ${orderId}`,
-    );
+    const link = await this.ifoodOrderLinkService.findByIfoodOrderId(orderId, event?.merchantId || undefined);
+    const delivery = await this.deliveryRepository.findOne({ where: link ? { id: link.deliveryId } : { ifoodOrderId: orderId, ...(event?.merchantId ? { ifoodMerchantId: event.merchantId } : {}) } as any });
+    if (!delivery || !delivery.isActive || delivery.status === StatusDelivery.FINISHED || delivery.status === StatusDelivery.CANCELED) return;
+    const code = event?.fullCode || event?.code || 'CONCLUDED';
+    const fields = { ifoodStatus: code, externalStatus: code, logisticsStatus: code, updatedAt: addHours(new Date(), -3) };
+    const canFinish = Boolean(delivery.motoboy?.id && delivery.onCoursedAt && delivery.arrivedAtStoreAt && delivery.collectedAt && delivery.arrivedAtDestinationAt &&
+      [StatusDelivery.ARRIVED_AT_DESTINATION, StatusDelivery.AWAITING_CODE].includes(delivery.status) &&
+      this.hasValidIfoodPayout(delivery));
+    const result = await this.deliveryRepository.updateOne({ id: delivery.id, isActive: true, status: delivery.status,
+      'motoboy.id': delivery.motoboy?.id ?? null } as any, { $set: canFinish ? { ...fields, status: StatusDelivery.FINISHED, finishedAt: fields.updatedAt } : fields } as any);
+    if (!result.matchedCount) throw new ConflictException('Entrega mudou durante conclusão iFood.');
+    if (!canFinish) this.logger.warn(`DIVERGENCIA_IFOOD_CONCLUSAO orderId=${orderId} deliveryId=${delivery.id} status=${delivery.status}: etapas ou repasse ausentes`);
+    const updated = await this.deliveryRepository.findOneByOrFail({ id: delivery.id });
+    this.ordersGateway.emitDeliveryUpdated(DeliveryResult.fromEntity(updated), updated.establishment?.cityId);
   }
 
   async findOneUserById(userId: string) {
@@ -2526,7 +2506,7 @@ export class DeliveryService implements OnModuleInit {
     });
 
     let updated: DeliveryEntity;
-    if (this.isShopkeeperUser(userFinded)) {
+    if (this.isShopkeeperUser(userFinded) || this.isAdminOrSuperAdmin(userFinded)) {
       // Compare-and-set: permite liberar sem atribuição prévia ou liberar
       // exclusivamente para o MESMO motoboy já salvo. Nunca permite reatribuir.
       // A verificação é atômica: troca concorrente, cancelamento ou outra liberação
@@ -2541,6 +2521,7 @@ export class DeliveryService implements OnModuleInit {
             ? { 'motoboy.id': motoboyIdAlreadySaved }
             : this.getUnassignedDeliveryCondition()),
           status: StatusDelivery.AWAITING_RELEASE,
+          isActive: true,
         } as any,
         { $set: setPayload } as any,
       );
@@ -2554,6 +2535,7 @@ export class DeliveryService implements OnModuleInit {
       updated = await this.deliveryRepository.save(releasePayload);
     }
 
+    if (delivery.motoboy?.id !== updated.motoboy?.id) this.logger.warn(`ATRIBUICAO_LIBERACAO deliveryId=${delivery.id} actor=${userFinded.id} role=${userFinded.type} after=${updated.motoboy?.id || '-'}`);
     const ifoodLink = await this.ifoodOrderLinkService.findByDeliveryId(
       delivery.id,
     );
@@ -2587,29 +2569,21 @@ export class DeliveryService implements OnModuleInit {
   }
 
   async updateExternalIfoodStatus(orderId: string, event?: any) {
-    const ifoodLink =
-      await this.ifoodOrderLinkService.findByIfoodOrderId(orderId);
-    if (!ifoodLink) return;
-
+    const ifoodLink = await this.ifoodOrderLinkService.findByIfoodOrderId(orderId, event?.merchantId || undefined);
     const delivery = await this.deliveryRepository.findOne({
-      where: { id: ifoodLink.deliveryId, isActive: true } as any,
+      where: { ...(ifoodLink ? {id: ifoodLink.deliveryId} : {ifoodOrderId: orderId, ...(event?.merchantId ? {ifoodMerchantId: event.merchantId} : {})}), isActive:true } as any,
     });
     if (!delivery) return;
 
     const externalCode = String(
       event?.fullCode || event?.code || event?.metadata?.status || '',
     ).trim();
-    if (!externalCode) return;
+    if (!externalCode || [StatusDelivery.FINISHED, StatusDelivery.CANCELED].includes(delivery.status)) return;
+    if (['CAN','CANCELLED','CON','CONCLUDED'].includes(delivery.ifoodStatus) && !['CAN','CANCELLED'].includes(externalCode)) return;
 
-    const updated = await this.deliveryRepository.save(
-      this.buildPersistableDelivery({
-        ...delivery,
-        ifoodStatus: externalCode,
-        externalStatus: externalCode,
-        logisticsStatus: externalCode,
-        updatedAt: addHours(new Date(), -3),
-      }),
-    );
+    await this.deliveryRepository.updateOne({ id: delivery.id, isActive: true, status: delivery.status } as any,
+      { $set: { ifoodStatus: externalCode, externalStatus: externalCode, logisticsStatus: externalCode } } as any);
+    const updated = await this.deliveryRepository.findOneByOrFail({ id: delivery.id });
 
     this.ordersGateway.emitDeliveryUpdated(
       DeliveryResult.fromEntity(updated),
@@ -2665,11 +2639,15 @@ export class DeliveryService implements OnModuleInit {
     deliveryId: string,
     data: Record<string, any>,
     requireUnassigned = false,
+    expected?: DeliveryEntity,
   ) {
     const currentDelivery = await this.deliveryRepository.findOneByOrFail({
       id: deliveryId,
     });
 
+    if (expected && (currentDelivery.status !== expected.status || currentDelivery.isActive !== expected.isActive || currentDelivery.motoboy?.id !== expected.motoboy?.id || String(currentDelivery.updatedAt) !== String(expected.updatedAt))) {
+      throw new ConflictException('Entrega alterada por outra operação. Atualize o painel.');
+    }
     const sanitizedData = Object.fromEntries(
       Object.entries(data || {}).filter(([, value]) => value !== undefined),
     );
@@ -2696,6 +2674,9 @@ export class DeliveryService implements OnModuleInit {
       {
         id: deliveryId,
         ...(requireUnassigned ? this.getUnassignedDeliveryCondition() : {}),
+        status: currentDelivery.status,
+        isActive: currentDelivery.isActive,
+        updatedAt: currentDelivery.updatedAt,
       } as any,
       { $set: setPayload } as any,
     );

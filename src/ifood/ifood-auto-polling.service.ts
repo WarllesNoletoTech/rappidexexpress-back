@@ -10,6 +10,7 @@ import { ConfigService } from '@nestjs/config';
 import { DeliveryService } from '../delivery/delivery.service';
 import { IfoodEventService } from './ifood-event.service';
 import { IfoodImportService } from './ifood-import.service';
+import { IfoodWebhookService } from './ifood-webhook.service';
 import { IfoodPollingService } from './ifood-polling.service';
 
 @Injectable()
@@ -40,6 +41,7 @@ export class IfoodAutoPollingService implements OnModuleInit, OnModuleDestroy {
     private readonly ifoodEventService: IfoodEventService,
     @Inject(forwardRef(() => DeliveryService))
     private readonly deliveryService: DeliveryService,
+    private readonly webhookService?: IfoodWebhookService,
   ) {}
 
   async onModuleInit() {
@@ -158,21 +160,8 @@ export class IfoodAutoPollingService implements OnModuleInit, OnModuleDestroy {
           this.ifoodImportService.isEligibleImportEvent?.(event) === true,
       );
 
-      // Salvar comprovantes de conclusão ANTES do ACK. Se o processamento da
-      // entrega falhar, o evento continuará disponível para reconciliação.
-      const securedConclusionEventIds = new Set<string>();
-      for (const event of freshEvents) {
-        const eventId = String(event?.id || '').trim();
-        if (
-          !eventId ||
-          securedConclusionEventIds.has(eventId) ||
-          !(event?.code === 'CON' || event?.fullCode === 'CONCLUDED')
-        ) {
-          continue;
-        }
-        await this.ifoodEventService.markAsProcessed(event, false, 'POLLING');
-        securedConclusionEventIds.add(eventId);
-      }
+      // Persistir todos os eventos antes de confirmar recebimento ao iFood.
+      for (const event of allEvents) await this.ifoodEventService.receive(event, 'POLLING');
 
       if (polledAckTargets.length > 0) {
         await this.ackWithDeadlineAndFallback(polledAckTargets);
@@ -208,73 +197,7 @@ export class IfoodAutoPollingService implements OnModuleInit, OnModuleDestroy {
         `ACK enviado ao iFood e confirmado localmente: ${polledEventIds.length + pendingRetryIds.length}`,
       );
 
-      const cancellationEvents = freshEvents.filter(
-        (event) => event?.code === 'CAN' || event?.fullCode === 'CANCELLED',
-      );
-      const cancellationRequestFailedEvents = freshEvents.filter(
-        (event) =>
-          event?.code === 'CRF' ||
-          event?.fullCode === 'CANCELLATION_REQUEST_FAILED',
-      );
-
-      const conclusionEvents = freshEvents.filter(
-        (event) => event?.code === 'CON' || event?.fullCode === 'CONCLUDED',
-      );
-
-      const dropCodeRequestedEvents = freshEvents.filter(
-        (event) => event?.fullCode === 'DELIVERY_DROP_CODE_REQUESTED',
-      );
-
-      for (const event of dropCodeRequestedEvents) {
-        this.logger.log(
-          `Evento DELIVERY_DROP_CODE_REQUESTED recebido. OrderId: ${event?.orderId}. MerchantId: ${event?.merchantId || 'N/A'}.`,
-        );
-      }
-
-      for (const event of cancellationEvents) {
-        this.logger.log(
-          `iFood: pedido ignorado porque está cancelado | merchantId=${event?.merchantId ?? 'n/a'} orderId=${event?.orderId ?? 'n/a'} code=${event?.code ?? ''} fullCode=${event?.fullCode ?? ''}`,
-        );
-        await this.deliveryService.cancelDeliveryFromIfood(
-          event.orderId,
-          event,
-        );
-      }
-
-      for (const event of cancellationRequestFailedEvents) {
-        await this.deliveryService.handleIfoodCancellationRequestFailed(
-          event.orderId,
-          event,
-        );
-      }
-
-      for (const event of conclusionEvents) {
-        await this.deliveryService.finishDeliveryFromIfood(
-          event.orderId,
-          event,
-        );
-      }
-
-      if (freshEvents.length > 0) {
-        for (const event of eligibleEvents) {
-          this.logger.log(
-            `iFood: evento recebido para merchant ativo | merchantId=${event?.merchantId ?? 'n/a'} orderId=${event?.orderId ?? 'n/a'} code=${event?.code ?? ''} fullCode=${event?.fullCode ?? ''}`,
-          );
-        }
-        if (eligibleEvents.length > 0) {
-          this.logger.log(
-            `iFood: tentando importar pedido | total=${eligibleEvents.length}`,
-          );
-        }
-        await this.ifoodImportService.importFromEvents(freshEvents);
-
-        for (const event of freshEvents) {
-          if (securedConclusionEventIds.has(String(event?.id || '').trim())) {
-            continue; // Já persistido antes do ACK; acknowledged atualizado.
-          }
-          await this.ifoodEventService.markAsProcessed(event, true, 'POLLING');
-        }
-      }
+      await this.webhookService?.drain();
       await this.ifoodImportService.retryPendingImportsForActiveMerchants?.(
         150,
       );

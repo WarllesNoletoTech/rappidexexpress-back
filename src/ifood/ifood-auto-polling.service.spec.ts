@@ -29,7 +29,7 @@ describe('IfoodAutoPollingService', () => {
     } as any;
     const ifoodEventService = {
       findByEventId: jest.fn().mockResolvedValue(null),
-      markAsProcessed: jest.fn().mockResolvedValue(undefined),
+      receive: jest.fn().mockResolvedValue(undefined),
       markAsAcknowledged: jest.fn().mockResolvedValue(undefined),
       findUnacknowledgedEvents: jest.fn().mockResolvedValue([]),
       findUnacknowledgedEventIds: jest.fn().mockResolvedValue([]),
@@ -48,6 +48,13 @@ describe('IfoodAutoPollingService', () => {
       ifoodImportService,
       ifoodEventService,
       deliveryService,
+      { drain: async () => {
+        for (const e of pollingResult.events || []) {
+          if (e.code === 'CAN' || e.fullCode === 'CANCELLED') await deliveryService.cancelDeliveryFromIfood(e.orderId,e);
+          else if (e.code === 'CRF' || e.fullCode === 'CANCELLATION_REQUEST_FAILED') await deliveryService.handleIfoodCancellationRequestFailed(e.orderId,e);
+          else if (e.code === 'CON' || e.fullCode === 'CONCLUDED') await deliveryService.finishDeliveryFromIfood(e.orderId,e);
+        }
+      }} as any,
     );
 
     return {
@@ -300,7 +307,7 @@ describe('Persistência de conclusão antes do ACK', () => {
     } as any;
     const eventService = {
       findByEventId: jest.fn().mockResolvedValue(null),
-      markAsProcessed: jest.fn().mockResolvedValue(undefined),
+      receive: jest.fn().mockResolvedValue(undefined),
       markAsAcknowledged: jest.fn().mockResolvedValue(undefined),
       findUnacknowledgedEvents: jest.fn().mockResolvedValue([]),
     } as any;
@@ -313,10 +320,10 @@ describe('Persistência de conclusão antes do ACK', () => {
     );
 
     await (service as any).runPollingCycle();
-    expect(eventService.markAsProcessed).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'evt-con' }), false, 'POLLING',
+    expect(eventService.receive).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'evt-con' }), 'POLLING',
     );
-    expect(eventService.markAsProcessed.mock.invocationCallOrder[0])
+    expect(eventService.receive.mock.invocationCallOrder[0])
       .toBeLessThan(ifoodPollingService.acknowledgeEvents.mock.invocationCallOrder[0]);
   });
 });

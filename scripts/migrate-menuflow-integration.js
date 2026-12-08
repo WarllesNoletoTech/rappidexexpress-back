@@ -21,7 +21,7 @@ async function main() {
 
   try {
     const users = db.collection('user_entity');
-    const deliveries = db.collection('delivery');
+    const deliveries = db.collection('delivery_entity');
     const [userDuplicates, deliveryDuplicates] = await Promise.all([
       duplicateValues(users, 'menuFlowCompanyId'),
       duplicateValues(deliveries, 'menuFlowOrderId'),
@@ -40,6 +40,9 @@ async function main() {
       return;
     }
 
+    // Empty values are not links. Remove only empty legacy integration fields.
+    await users.updateMany({ menuFlowCompanyId: '' }, { $unset: { menuFlowCompanyId: '' } });
+    await deliveries.updateMany({ menuFlowOrderId: '' }, { $unset: { menuFlowOrderId: '' } });
     await users.createIndex(
       { menuFlowCompanyId: 1 },
       {

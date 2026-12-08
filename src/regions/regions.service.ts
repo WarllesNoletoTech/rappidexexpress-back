@@ -217,7 +217,14 @@ export class RegionsService {
     const city=await this.city(cityId);
     const delivery=await this.deliveries.findOne({where:{id:deliveryId}});
     if (!delivery||delivery.establishment?.cityId!==cityId) throw new NotFoundException('Entrega não encontrada nesta cidade.');
-    if (delivery.feeResolutionStatus && delivery.feeResolutionStatus!=='PENDING') throw new BadRequestException('Entrega já possui tarifa registrada.');
+    if (delivery.feeResolutionStatus && delivery.feeResolutionStatus!=='PENDING' && !(city.feeMode !== 'neighborhood' && delivery.feeResolutionStatus==='FIXED' && delivery.motoboyDeliveryFee == null)) throw new BadRequestException('Entrega já possui tarifa registrada.');
+    if (city.feeMode !== 'neighborhood') {
+      const snapshot = this.calculate(city, delivery.establishment, undefined, true);
+      if (snapshot.feeResolutionStatus === 'PENDING') throw new BadRequestException('Configure os valores fixos da cidade antes de regularizar.');
+      const result = await this.deliveries.updateOne({id:deliveryId, isActive:true, $or:[{feeResolutionStatus:'PENDING'}, {feeResolutionStatus:null}, {feeResolutionStatus:'FIXED', motoboyDeliveryFee:null}]} as any, {$set:snapshot});
+      if (!result.modifiedCount) throw new BadRequestException('Tarifa já regularizada ou entrega encerrada.');
+      return {id:deliveryId,...snapshot};
+    }
     const neighborhood=(city.neighborhoods||[]).find(n=>n.id===neighborhoodId&&n.active);
     if (!neighborhood) throw new BadRequestException('Bairro inexistente ou inativo.');
     const store=await this.users.findOne({where:{id:delivery.establishment.id}});
@@ -230,12 +237,15 @@ export class RegionsService {
     return {id:deliveryId,...snapshot};
   }
 
-  calculate(city:CityEntity,store:UserEntity,neighborhoodName?:string):PricingSnapshot {
+  calculate(city:CityEntity,store:UserEntity,neighborhoodName?:string, strictFixed = false):PricingSnapshot {
     if (city.feeMode!=='neighborhood'){
       const original=String(city.deliveryValue??'').replace(/R\$/gi,'').replace(/\s/g,'').trim();
       const numeric=Number(original.includes(',')?original.replace(/\./g,'').replace(',','.'):original);
-      return {feeResolutionStatus:'FIXED',establishmentDeliveryCharge:amount(city.deliveryFeeValue??0),
-        ...(original&&Number.isFinite(numeric)&&numeric>=0?{motoboyDeliveryFee:amount(numeric)}:{}),platformServiceFee:0};
+      const charge = city.deliveryFeeValue;
+      if (strictFixed && (!original || !Number.isFinite(numeric) || numeric < 0 || charge == null || !Number.isFinite(Number(charge)) || Number(charge) < numeric))
+        return {feeResolutionStatus:'PENDING'};
+      return {feeResolutionStatus:'FIXED',establishmentDeliveryCharge:amount(charge ?? 0),
+        ...(original && Number.isFinite(numeric) && numeric >= 0 ? {motoboyDeliveryFee:amount(numeric)} : {}),platformServiceFee:0};
     }
     const neighborhood=(city.neighborhoods||[]).find(n=>n.active &&
       [n.name,...(n.aliases||[])].some(name=>normalizedNeighborhood(name)===normalizedNeighborhood(neighborhoodName||'')));

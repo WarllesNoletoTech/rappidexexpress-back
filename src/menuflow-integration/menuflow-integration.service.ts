@@ -1,4 +1,4 @@
-import { forwardRef, Inject, Injectable, Logger } from '@nestjs/common';
+import { ConflictException, forwardRef, Inject, Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { addHours } from 'date-fns';
 import { MongoRepository } from 'typeorm';
@@ -195,10 +195,30 @@ export class MenuFlowIntegrationService {
     }
   }
 
+  private async findMenuFlowDelivery(identifier: string) {
+    return await this.deliveries.findOneBy({ source: 'MENU_FLOW', id: identifier } as any)
+      || await this.deliveries.findOneBy({ source: 'MENU_FLOW', menuFlowOrderId: identifier } as any);
+  }
+
+  async releaseDelivery(identifier: string) {
+    const delivery = await this.findMenuFlowDelivery(identifier);
+    if (!delivery) return { found: false, released: false };
+    if (delivery.status !== StatusDelivery.AWAITING_RELEASE) return { found: true, released: false, delivery: DeliveryResult.fromEntity(delivery) };
+    const company = await this.users.findOneBy({ id: delivery.establishment?.id } as any);
+    if (!company || !company.isActive || company.blocked || !company.menuFlowEnabled || company.menuFlowCompanyId !== delivery.menuFlowCompanyId) throw new ConflictException('Vínculo Menu Flow inativo ou inválido.');
+    try {
+      const updated = await this.deliveryService.releaseDelivery(delivery.id, { id: company.id, phone: company.phone || '', user: company.user, type: company.type, permission: company.permission, cityId: company.cityId });
+      this.statusSync.queueDelivery(delivery.id);
+      return { found: true, released: true, delivery: updated };
+    } catch (error) {
+      const current = await this.findMenuFlowDelivery(identifier);
+      if (current && current.status !== StatusDelivery.AWAITING_RELEASE) return { found: true, released: false, delivery: DeliveryResult.fromEntity(current) };
+      throw error;
+    }
+  }
+
   async cancelDelivery(menuFlowOrderId: string) {
-    const delivery = await this.deliveries.findOneBy({
-      menuFlowOrderId,
-    } as any);
+    const delivery = await this.findMenuFlowDelivery(menuFlowOrderId);
     if (!delivery) return { found: false, cancelled: false };
     if (delivery.status === StatusDelivery.CANCELED) {
       return { found: true, cancelled: true, deliveryId: delivery.id };
@@ -212,15 +232,15 @@ export class MenuFlowIntegrationService {
       };
     }
 
+    if (delivery.motoboy?.id || ![StatusDelivery.AWAITING_RELEASE, StatusDelivery.PENDING].includes(delivery.status)) return { found: true, cancelled: false, locked: true, status: delivery.status };
     const now = addHours(new Date(), -3);
-    const updated = await this.deliveries.save({
-      ...delivery,
-      status: StatusDelivery.CANCELED,
-      isActive: false,
-      finishedAt: now,
-      updatedAt: now,
-      menuFlowSyncPending: true,
-    });
+    const result = await this.deliveries.updateOne({ id: delivery.id, source: 'MENU_FLOW', status: delivery.status, isActive: true, motoboy: null, motoboyId: null, deliveryManId: null, assignedTo: null, courierId: null } as any, { $set: { status: StatusDelivery.CANCELED, isActive: false, finishedAt: now, updatedAt: now, menuFlowSyncPending: true } } as any);
+    if (!result.matchedCount) {
+      const current = await this.findMenuFlowDelivery(menuFlowOrderId);
+      if (current?.status === StatusDelivery.CANCELED) return { found: true, cancelled: true, deliveryId: current.id };
+      return { found: Boolean(current), cancelled: false, locked: true, status: current?.status };
+    }
+    const updated = await this.deliveries.findOneByOrFail({ id: delivery.id });
     this.statusSync.queueDelivery(updated.id);
     this.logger.log(
       `Menu Flow -> Rappidex cancelado orderId=${menuFlowOrderId} deliveryId=${updated.id}`,
