@@ -46,7 +46,8 @@ export class IfoodWebhookService implements OnModuleInit, OnModuleDestroy {
           this.logger.error(`Evento iFood pendente ${event.id}: ${error?.message || error}`);
         }
       }
-      await this.deliveryService.retryIfoodWorkflow?.();
+      // Event ingestion must not wait for remote movement/status requests.
+      void this.deliveryService.retryIfoodWorkflow?.();
     } catch (error: any) { this.logger.error(`Fila iFood: ${error?.message || error}`); }
     finally { this.running = false; }
   }

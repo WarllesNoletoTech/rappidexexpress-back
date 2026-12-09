@@ -33,7 +33,7 @@ export function auditDelivery(row:AuditDelivery, credits:AuditCredit[], links:Au
   const external=String(row.ifoodStatus||'').toUpperCase();
   const canceled=row.status===StatusDelivery.CANCELED;
   const finished=row.status===StatusDelivery.FINISHED;
-  if ((canceled&&!['CAN','CANCELLED'].includes(external))||(!canceled&&['CAN','CANCELLED'].includes(external))) issues.push('Divergência de cancelamento');
+  if ((canceled&&!['CAN','CANCELLED','CANCELED'].includes(external))||(!canceled&&['CAN','CANCELLED','CANCELED'].includes(external))) issues.push('Divergência de cancelamento');
   if ((finished&&!['CON','CONCLUDED'].includes(external)&&!row.manualFinishedAt)||(!finished&&['CON','CONCLUDED'].includes(external))) issues.push('Divergência de conclusão');
   if (finished&&!row.motoboy?.id) issues.push('Finalizado sem motoboy');
   if (!hasConsume) issues.push('Consumo de crédito não localizado');

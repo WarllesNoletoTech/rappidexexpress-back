@@ -4,7 +4,7 @@ import { MongoRepository } from 'typeorm';
 import { JwtAuthGuard } from '../authenticator/guards/jwt-auth.guard';
 import { User } from '../shared/decorators';
 import { UserRequest } from '../shared/interfaces';
-import { UserType } from '../shared/constants/enums.constants';
+import { UserType, StatusDelivery } from '../shared/constants/enums.constants';
 import { DeliveryEntity, UserEntity, IfoodEventEntity, IfoodCreditHistoryEntity, IfoodOrderLinkEntity } from '../database/entities';
 import { auditCreditBalance, auditDelivery } from './ifood-audit';
 
@@ -54,7 +54,11 @@ export class IfoodAuditController {
     const c=await this.users.findOneBy({id});
     if(!c||![UserType.SHOPKEEPER,UserType.SHOPKEEPERADMIN].includes(c.type))throw new NotFoundException('Empresa não encontrada.');
     const where:any={'establishment.id':id,ifoodOrderId:{$exists:true,$nin:['',null]}};
-    if(mode==='pending')where.$or=[{ifoodWorkflowAction:{$exists:true,$nin:['',null]}},{ifoodCancellationPending:true},{ifoodFinalizationPending:true},{ifoodCancellationRefundPending:true},{feeResolutionStatus:'PENDING'}];
+    if(mode==='pending')where.$or=[{ifoodWorkflowAction:{$exists:true,$nin:['',null]}},{ifoodCancellationPending:true},{ifoodFinalizationPending:true},{ifoodCancellationRefundPending:true},{feeResolutionStatus:'PENDING'},
+      {status:StatusDelivery.FINISHED,manualFinishedAt:null,ifoodStatus:{$nin:['CON','CONCLUDED']}},
+      {status:StatusDelivery.CANCELED,ifoodStatus:{$nin:['CAN','CANCELLED','CANCELED']}},
+      {status:{$ne:StatusDelivery.FINISHED},ifoodStatus:{$in:['CON','CONCLUDED']}},
+      {status:{$ne:StatusDelivery.CANCELED},ifoodStatus:{$in:['CAN','CANCELLED','CANCELED']}}];
     const deliveries=await this.deliveries.find({where,order:{createdAt:'DESC',id:'ASC'},skip:(p-1)*LIMIT,take:LIMIT+1});
     const rows=deliveries.slice(0,LIMIT);
     const orderIds=[...new Set(rows.map(d=>d.ifoodOrderId).filter((v):v is string=>!!v))];

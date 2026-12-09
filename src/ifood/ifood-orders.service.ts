@@ -257,16 +257,17 @@ export class IfoodOrdersService {
     } catch (error: any) {
       const status = error?.response?.status;
       const data = error?.response?.data;
-      const description = data?.description || data?.error?.message || '';
+      const description = String(data?.description || data?.message || data?.error?.message || '');
+      const alreadyVerified = /already (?:been )?(?:verified|validated)|j[aá] (?:foi )?(?:validado|verificado)/i.test(description);
 
       this.logger.error('Erro ao validar código de entrega no iFood', {
         status,
-        data,
         orderId,
       });
 
+      if (alreadyVerified && [400,409,422].includes(status)) throw Object.assign(new InternalServerErrorException('Código já verificado no iFood; aguardando conciliação.'),{ifoodHttpStatus:status,ifoodAlreadyVerified:true});
       if (
-        [400, 422].includes(status) && /invalid|incorrect|does not match|incorret/i.test(String(description))
+        [400, 422].includes(status) && /invalid|incorrect|does not match|incorret|inv[aá]lid/i.test(description)
       ) {
         throw new BadRequestException('Código de entrega do iFood inválido.');
       }

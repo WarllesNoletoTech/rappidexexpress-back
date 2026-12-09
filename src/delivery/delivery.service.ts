@@ -81,6 +81,7 @@ export class DeliveryService implements OnModuleInit {
   private readonly logger = new Logger(DeliveryService.name);
   private readonly defaultMaxConcurrentDeliveries = 2;
   private ifoodWorkflowRunning = false;
+  private ifoodHistoryRunning = false;
   blockDeliverys = false;
   constructor(
     @InjectRepository(UserEntity)
@@ -536,37 +537,57 @@ export class DeliveryService implements OnModuleInit {
         if (['CAN', 'CANCELED', 'CANCELLED'].includes(external.status)) {
           throw new BadRequestException('Pedido cancelado no iFood. Aguarde a sincronização do cancelamento.');
         }
-        if (external.isConcluded || (external.status === 'UNKNOWN' && ['CON','CONCLUDED'].includes(previousDelivery.ifoodStatus))) return {};
+        if (external.isConcluded) { await this.recordIfoodConclusionForLocalFinish(previousDelivery); return {}; }
+        if (external.status === 'UNKNOWN' && ['CON','CONCLUDED'].includes(previousDelivery.ifoodStatus)) return {};
         if (previousDelivery.ifoodFinalizationPending) {
           throw new BadRequestException('Finalização solicitada. Aguarde a confirmação do iFood.');
         }
-        if (previousDelivery.ifoodWorkflowV2 && !previousDelivery.ifoodArrivedAtDestinationSynced) {
-          throw new BadRequestException('Aguardando confirmação da chegada ao destino pelo iFood.');
-        }
         const hasCode = await this.ifoodEventService.hasDeliveryDropCodeRequested(orderId, merchantId);
+        if (previousDelivery.ifoodWorkflowV2 && !previousDelivery.ifoodArrivedAtDestinationSynced) {
+          const events = this.verifiedIfoodEvents(await this.ifoodEventService.findByOrderId(orderId),merchantId);
+          const requested = previousDelivery.ifoodWorkflowActionAt ? new Date(previousDelivery.ifoodWorkflowActionAt).getTime() : 0;
+          const proof = events.some(e=>[e.code,e.fullCode].some(c=>this.ifoodProgressRank(c)===5) && Number.isFinite(Date.parse(e.createdAt||'')) && Date.parse(e.createdAt||'')>=requested-1000);
+          if (!proof || !previousDelivery.arrivedAtDestinationAt) {
+            void this.retryIfoodWorkflow();
+            throw new BadRequestException('Sincronizando a chegada ao destino com o iFood. Tente novamente em instantes.');
+          }
+          // A verified arrival event supersedes stale queue flags.
+          // The atomic finalization reservation below prevents duplicate codes.
+        }
         if (!hasCode) throw new BadRequestException('Aguardando confirmação de conclusão ou solicitação do código pelo iFood.');
         if (!deliveryData.deliveryCode) throw new BadRequestException('Informe o código de entrega do iFood.');
         // Reserve one verification attempt atomically; do not resend accepted or uncertain requests.
         const reserve = await this.deliveryRepository.updateOne({id: previousDelivery.id, isActive: true, status: previousDelivery.status,
           ifoodFinalizationPending: {$ne: true}, ifoodCancellationPending: {$ne: true}} as any,
-          {$set: {ifoodFinalizationPending: true}} as any);
+          {$set: {ifoodFinalizationPending: true,ifoodTerminalRetryAt:new Date()}} as any);
         if (!reserve.matchedCount) throw new BadRequestException('Finalização ou cancelamento já solicitado. Aguarde o iFood.');
         let verifyResult: any;
         try {
           verifyResult = await this.ifoodOrdersService.verifyDeliveryCode(orderId, deliveryData.deliveryCode, merchantId);
-          if (verifyResult?.success === false || verifyResult?.accepted === false) throw new BadRequestException('Código de entrega inválido.');
+          if (verifyResult?.success === false || verifyResult?.accepted === false || verifyResult?.valid === false) throw new BadRequestException('Código de entrega inválido.');
         } catch (error: any) {
           // Rejected requests can be corrected. A timeout/5xx is ambiguous and remains pending for reconciliation.
-          if (error instanceof BadRequestException || [400, 401, 403, 412, 422, 429].includes(error?.ifoodHttpStatus)) {
+          if (error instanceof BadRequestException || (!error?.ifoodAlreadyVerified && [400, 401, 403, 412, 422, 429].includes(error?.ifoodHttpStatus))) {
             await this.deliveryRepository.updateOne({id: previousDelivery.id, isActive:true} as any, {$set:{ifoodFinalizationPending:false}} as any);
+          }
+          if (error?.ifoodAlreadyVerified) {
+            const state=await this.getIfoodConclusionStatus(orderId,merchantId);
+            if (state.isConcluded) { await this.recordIfoodConclusionForLocalFinish(previousDelivery); return {}; }
+            void this.retryIfoodWorkflow();
+            throw new BadRequestException('O iFood informou que o código já foi verificado. Aguardando confirmação da conclusão; não reenvie.');
+          }
+          if (!(error instanceof BadRequestException) && ![400,401,403,412,422,429].includes(error?.ifoodHttpStatus)) {
+            void this.retryIfoodWorkflow();
+            throw new BadRequestException('Não foi possível confirmar a resposta do iFood. A entrega está em conciliação automática; não reenvie o código.');
           }
           throw error;
         }
         const pendingDelivery = await this.deliveryRepository.findOneByOrFail({id:previousDelivery.id});
         this.ordersGateway.emitDeliveryUpdated(DeliveryResult.fromEntity(pendingDelivery),pendingDelivery.establishment?.cityId);
         const confirmed = await this.getIfoodConclusionStatus(orderId, merchantId);
-        if (confirmed.isConcluded) return {};
-        throw new BadRequestException('Código enviado. Aguardando confirmação de conclusão pelo iFood.');
+        if (confirmed.isConcluded) { await this.recordIfoodConclusionForLocalFinish(previousDelivery); return {}; }
+        void this.retryIfoodWorkflow();
+        throw new BadRequestException('Código enviado. Aguardando confirmação do iFood. Não é necessário reenviar.');
       }
 
       return {};
@@ -621,9 +642,19 @@ export class DeliveryService implements OnModuleInit {
     let orderStatus = '';
     try { orderStatus = normalize(await this.ifoodOrdersService.getOrderDetails(orderId, merchantId)); } catch (_) {}
     if (!terminal.includes(orderStatus)) {
-      try { const status = normalize(await this.ifoodOrdersService.getOrderState(orderId, merchantId)); if (status) orderStatus = status; } catch (_) {}
+      try { const status = normalize(await this.ifoodOrdersService.getOrderState(orderId, merchantId)); if (terminal.includes(status) || !orderStatus) orderStatus = status; } catch (_) {}
     }
     return {status: orderStatus || 'UNKNOWN', isConcluded: ['CON','CONCLUDED'].includes(orderStatus)};
+  }
+
+  private async recordIfoodConclusionForLocalFinish(delivery: DeliveryEntity) {
+    // Persist the actual read result before the normal local CAS finalization.
+    // Do not clear the code reservation until local finalization is committed.
+    const result=await this.deliveryRepository.updateOne({id:delivery.id,isActive:true,status:delivery.status,
+      'motoboy.id':delivery.motoboy?.id ?? null,ifoodCancellationPending:{$ne:true},
+      ifoodStatus:{$nin:['CAN','CANCELLED','CANCELED']}} as any,
+      {$set:{ifoodStatus:'CONCLUDED',externalStatus:'CONCLUDED',logisticsStatus:'CONCLUDED'}} as any);
+    if (!result.matchedCount) throw new ConflictException('A entrega mudou durante a confirmação do iFood. Atualize o painel.');
   }
 
   private async requestIfoodCancellation(delivery: DeliveryEntity) {
@@ -652,21 +683,118 @@ export class DeliveryService implements OnModuleInit {
     this.ordersGateway.emitDeliveryUpdated(DeliveryResult.fromEntity(updated), updated.establishment?.cityId);
   }
 
+  // A later logistics milestone can prove an earlier movement succeeded even if
+  // its individual event was lost. Generic order DISPATCHED is not proof of
+  // driver assignment, and no progress evidence creates a physical local step.
+  private ifoodProgressRank(code: unknown): number {
+    const c = String(code || '').trim().toUpperCase();
+    if (['ADR','ASSIGN_DRIVER'].includes(c)) return 1;
+    if (['GTO','GOING_TO_ORIGIN'].includes(c)) return 2;
+    if (['AAO','ARRIVED_AT_ORIGIN'].includes(c)) return 3;
+    if (['CLT','COLLECTED'].includes(c)) return 4;
+    if (['AAD','ARRIVED_AT_DESTINATION'].includes(c)) return 5;
+    return 0;
+  }
+
+  private ifoodTerminalCode(code: unknown): string | null {
+    const c = String(code || '').trim().toUpperCase();
+    if (['CON','CONCLUDED'].includes(c)) return 'CONCLUDED';
+    if (['CAN','CANCELLED','CANCELED'].includes(c)) return 'CANCELLED';
+    return null;
+  }
+
+  private clearIfoodWorkflow() {
+    return {ifoodWorkflowAction:null,ifoodWorkflowActionAt:null,ifoodWorkflowActionState:null,
+      ifoodWorkflowRetryAt:null,ifoodWorkflowLeaseUntil:null,ifoodFinalizationPending:false,ifoodCancellationPending:false};
+  }
+
+  private verifiedIfoodEvents(events: any[], merchantId: string) {
+    return events.filter(e=>e.merchantId===merchantId && ['POLLING','WEBHOOK_VERIFIED'].includes(e.verifiedSource));
+  }
+
+  // Historical reconciliation is read-only with respect to finances and local
+  // terminal status. Never reopen, finish, refund or pay a historical delivery.
+  private async reconcileClosedIfoodDelivery(row: DeliveryEntity, event?: any) {
+    if (!row.ifoodOrderId || !row.ifoodMerchantId || row.menuFlowOrderId ||
+        ![StatusDelivery.FINISHED,StatusDelivery.CANCELED].includes(row.status)) return;
+    if (event?.merchantId && event.merchantId !== row.ifoodMerchantId) return;
+    const code = this.ifoodTerminalCode(event?.fullCode || event?.code);
+    if (!code) return;
+    const ts = Date.parse(String(event?.createdAt || ''));
+    const previous = this.ifoodTerminalCode(row.ifoodStatus);
+    if (previous && previous !== code && event?.fromRead !== true &&
+        (!Number.isFinite(ts) || !row.ifoodLastEventAt || ts <= new Date(row.ifoodLastEventAt).getTime())) return;
+    const result = await this.deliveryRepository.updateOne({id:row.id,status:row.status,ifoodOrderId:row.ifoodOrderId,
+      ifoodMerchantId:row.ifoodMerchantId,ifoodStatus:row.ifoodStatus ?? null,ifoodLastEventAt:row.ifoodLastEventAt ?? null} as any,
+      {$set:{...this.clearIfoodWorkflow(),ifoodStatus:code,externalStatus:code,logisticsStatus:code,
+        ifoodLastEventCode:code==='CONCLUDED'?'CON':'CAN',ifoodLastEventFullCode:code,
+        ...(Number.isFinite(ts)&&(!row.ifoodLastEventAt||ts>=new Date(row.ifoodLastEventAt).getTime())?{ifoodLastEventAt:new Date(ts)}:{})}} as any);
+    if (!result.matchedCount) throw new ConflictException('Conciliação iFood concorrente; será reprocessada.');
+  }
+
+  private async recoverClosedIfoodDeliveries() {
+    // Bounded rolling sweep: old records remain visible for manual review.
+    // Include terminal rows with stale workflow flags irrespective of age.
+    const now = new Date();
+    const rows = await this.deliveryRepository.find({where:{ifoodOrderId:{$type:'string'},ifoodMerchantId:{$type:'string'},
+      status:{$in:[StatusDelivery.FINISHED,StatusDelivery.CANCELED]},menuFlowOrderId:null,
+      $and:[{$or:[{ifoodTerminalRetryAt:null},{ifoodTerminalRetryAt:{$lte:now}}]},{$or:[
+        {ifoodWorkflowAction:{$exists:true,$nin:[null,'']}},{ifoodWorkflowActionState:{$exists:true,$nin:[null,'']}},
+        {ifoodFinalizationPending:true},{ifoodCancellationPending:true},
+        {status:StatusDelivery.FINISHED,updatedAt:{$gte:new Date(Date.now()-7*86400000)},ifoodStatus:{$nin:['CON','CONCLUDED']}},
+        {status:StatusDelivery.CANCELED,updatedAt:{$gte:new Date(Date.now()-7*86400000)},ifoodStatus:{$nin:['CAN','CANCELLED','CANCELED']}}]}]} as any,
+      order:{ifoodTerminalRetryAt:'ASC'},take:10});
+    for (const row of rows) {
+      try {
+        const claim = await this.deliveryRepository.updateOne({id:row.id,status:row.status,$or:[{ifoodTerminalRetryAt:null},{ifoodTerminalRetryAt:{$lte:now}}]} as any,
+          {$set:{ifoodTerminalRetryAt:new Date(Date.now()+15*60000)}} as any);
+        if (!claim.matchedCount || !row.ifoodMerchantId || !row.ifoodOrderId) continue;
+        const recorded = this.ifoodTerminalCode(row.ifoodStatus);
+        const matchesLocal = recorded === (row.status===StatusDelivery.FINISHED?'CONCLUDED':'CANCELLED');
+        if (matchesLocal && (row.ifoodWorkflowAction || row.ifoodWorkflowActionState || row.ifoodFinalizationPending || row.ifoodCancellationPending)) {
+          // Remove a stale operation against an already recorded terminal order (e.g. 5194).
+          // This does not assert a new external status or change the financial record.
+          await this.reconcileClosedIfoodDelivery(row,{merchantId:row.ifoodMerchantId,fullCode:recorded}); continue;
+        }
+        const events = this.verifiedIfoodEvents(await this.ifoodEventService.findByOrderId(row.ifoodOrderId),row.ifoodMerchantId)
+          .filter(e=>this.ifoodTerminalCode(e.fullCode||e.code)&&Number.isFinite(Date.parse(e.createdAt||'')))
+          .sort((a,b)=>Date.parse(b.createdAt)-Date.parse(a.createdAt));
+        if (events.length && new Set(events.map(e=>this.ifoodTerminalCode(e.fullCode||e.code))).size===1 &&
+            (!this.ifoodTerminalCode(row.ifoodStatus)||this.ifoodTerminalCode(row.ifoodStatus)===this.ifoodTerminalCode(events[0].fullCode||events[0].code))) {
+          await this.reconcileClosedIfoodDelivery(row,events[0]); continue;
+        }
+        const age=Date.now()-new Date(row.createdAt || 0).getTime();
+        if (!Number.isFinite(age) || age<0 || age>8*3600000) {
+          await this.deliveryRepository.updateOne({id:row.id,status:row.status} as any,{$set:{ifoodTerminalRetryAt:new Date(Date.now()+86400000)}} as any);
+          continue;
+        }
+        const external=await this.getIfoodConclusionStatus(row.ifoodOrderId,row.ifoodMerchantId);
+        if (this.ifoodTerminalCode(external.status)) await this.reconcileClosedIfoodDelivery(row,{merchantId:row.ifoodMerchantId,fullCode:external.status,fromRead:true});
+      } catch (error:any) { this.logger.warn(`Conciliação histórica iFood ${row.id}: ${error?.message || error}`); }
+    }
+  }
+
   // Persisted lease + per-action state. An accepted 202 is not a confirmation.
   // A lost HTTP response is deliberately NOT blindly retried; matching events
   // reconcile it. A definite 429/401 can be safely retried after a delay.
   async retryIfoodWorkflow() {
+    if (!this.ifoodHistoryRunning) {
+      this.ifoodHistoryRunning = true;
+      void this.recoverClosedIfoodDeliveries().catch(error=>this.logger.warn(`Conciliação histórica: ${error?.message || error}`)).finally(()=>{this.ifoodHistoryRunning=false;});
+    }
     if (this.ifoodWorkflowRunning) return;
     this.ifoodWorkflowRunning = true;
     try {
       const rows = await this.deliveryRepository.find({where:{ifoodWorkflowV2:true,isActive:true,
         status:{$in:[StatusDelivery.ONCOURSE,StatusDelivery.ARRIVED_AT_STORE,StatusDelivery.COLLECTED,StatusDelivery.ARRIVED_AT_DESTINATION,StatusDelivery.AWAITING_CODE]},
         ifoodCancellationPending:{$ne:true},ifoodFinalizationPending:{$ne:true},
-        ifoodArrivedAtDestinationSynced:{$ne:true},
+        ifoodArrivedAtDestinationSynced:{$ne:true},ifoodStatus:{$nin:['CON','CONCLUDED','CAN','CANCELLED','CANCELED']},
         $and:[{$or:[{ifoodWorkflowRetryAt:null},{ifoodWorkflowRetryAt:{$lte:new Date()}}]},{$or:[{ifoodWorkflowLeaseUntil:null},{ifoodWorkflowLeaseUntil:{$lte:new Date()}}]}]} as any,
         order:{ifoodWorkflowRetryAt:'ASC'},take:50});
-      for (const row of rows) {
-        try { await this.advanceIfoodWorkflow(row); } catch (error:any) { this.logger.warn(`Fila de ações iFood ${row.id}: ${error?.message || error}`); }
+      for (let i=0;i<rows.length;i+=4) {
+        await Promise.all(rows.slice(i,i+4).map(async row=>{
+          try { await this.advanceIfoodWorkflow(row); } catch (error:any) { this.logger.warn(`Fila de ações iFood ${row.id}: ${error?.message || error}`); }
+        }));
       }
       const refunds = await this.deliveryRepository.find({where:{status:StatusDelivery.CANCELED,ifoodCancellationRefundPending:true} as any,take:25});
       for (const row of refunds) {
@@ -680,7 +808,7 @@ export class DeliveryService implements OnModuleInit {
         $and:[{$or:[{ifoodCancellationPending:true},{ifoodFinalizationPending:true}]},{$or:[{ifoodTerminalRetryAt:null},{ifoodTerminalRetryAt:{$lte:new Date()}}]}]} as any,take:25});
       for (const row of pending) {
         try {
-          const claim = await this.deliveryRepository.updateOne({id:row.id,isActive:true,$or:[{ifoodTerminalRetryAt:null},{ifoodTerminalRetryAt:{$lte:new Date()}}]} as any,{$set:{ifoodTerminalRetryAt:new Date(Date.now()+60000)}} as any);
+          const claim = await this.deliveryRepository.updateOne({id:row.id,isActive:true,$or:[{ifoodTerminalRetryAt:null},{ifoodTerminalRetryAt:{$lte:new Date()}}]} as any,{$set:{ifoodTerminalRetryAt:new Date(Date.now()+30000)}} as any);
           if (!claim.matchedCount || !row.ifoodMerchantId) continue;
           const external = await this.getIfoodConclusionStatus(row.ifoodOrderId,row.ifoodMerchantId);
           if (external.isConcluded) await this.finishDeliveryFromIfood(row.ifoodOrderId,{merchantId:row.ifoodMerchantId,fullCode:'CONCLUDED'});
@@ -692,17 +820,26 @@ export class DeliveryService implements OnModuleInit {
   }
 
   private async advanceIfoodWorkflow(row: DeliveryEntity) {
-    if (!row.motoboy?.id || !row.ifoodOrderId || !row.ifoodMerchantId || ['CAN','CANCELLED','CON','CONCLUDED'].includes(row.ifoodStatus)) return;
+    if (!row.motoboy?.id || !row.ifoodOrderId || !row.ifoodMerchantId || row.menuFlowOrderId || row.source==='MENU_FLOW' || this.ifoodTerminalCode(row.ifoodStatus)) return;
     const lease = new Date(Date.now() + 300000);
     const claim = await this.deliveryRepository.updateOne({id:row.id,isActive:true,status:row.status,'motoboy.id':row.motoboy.id,
       ifoodCancellationPending:{$ne:true},ifoodFinalizationPending:{$ne:true},
       $or:[{ifoodWorkflowLeaseUntil:null},{ifoodWorkflowLeaseUntil:{$lte:new Date()}}]} as any,{$set:{ifoodWorkflowLeaseUntil:lease}} as any);
     if (!claim.matchedCount) return;
-    const filter = {id:row.id,ifoodWorkflowLeaseUntil:lease,isActive:true,'motoboy.id':row.motoboy.id} as any;
-    const save = async (fields:Record<string,any>) => this.deliveryRepository.updateOne(filter,{$set:fields} as any);
+    const filter = {id:row.id,ifoodWorkflowLeaseUntil:lease,isActive:true,'motoboy.id':row.motoboy.id,status:{$nin:[StatusDelivery.FINISHED,StatusDelivery.CANCELED]},ifoodFinalizationPending:{$ne:true},ifoodCancellationPending:{$ne:true},ifoodStatus:{$nin:['CON','CONCLUDED','CAN','CANCELLED','CANCELED']}} as any;
+    const save = async (fields:Record<string,any>) => {
+      const result=await this.deliveryRepository.updateOne(filter,{$set:fields} as any);
+      if (result.matchedCount && Object.prototype.hasOwnProperty.call(fields,'ifoodWorkflowActionState')) {
+        try {
+          const updated=await this.deliveryRepository.findOneByOrFail({id:row.id});
+          this.ordersGateway.emitDeliveryUpdated(DeliveryResult.fromEntity(updated),updated.establishment?.cityId);
+        } catch (error:any) { this.logger.warn(`Aviso de sincronização iFood ${row.id}: ${error?.message || error}`); }
+      }
+      return result;
+    };
     try {
       const current = await this.deliveryRepository.findOneByOrFail({id:row.id});
-      if (!current.isActive || current.ifoodCancellationPending || current.ifoodFinalizationPending || ['CAN','CANCELLED','CON','CONCLUDED'].includes(current.ifoodStatus)) return;
+      if (!current.isActive || current.menuFlowOrderId || current.source==='MENU_FLOW' || current.ifoodCancellationPending || current.ifoodFinalizationPending || this.ifoodTerminalCode(current.ifoodStatus)) return;
       const o = row.ifoodOrderId, m = row.ifoodMerchantId;
       const steps = [
         {action:'assignDriver',flag:'ifoodAssignDriverSynced',codes:['ADR','ASSIGN_DRIVER'],allowed:Boolean(current.onCoursedAt),run:()=>this.ifoodOrdersService.assignDriver(o,current.motoboy,m)},
@@ -716,12 +853,38 @@ export class DeliveryService implements OnModuleInit {
       if (current.ifoodWorkflowAction === step.action && current.ifoodWorkflowActionAt) {
         const events = await this.ifoodEventService.findByOrderId(o);
         const requested = new Date(current.ifoodWorkflowActionAt).getTime();
-        const confirmed = events.some(e=> e.verifiedSource && e.merchantId===m &&
-          [e.code,e.fullCode].some(c=>step.codes.includes(String(c || '').toUpperCase())) &&
-          Number.isFinite(Date.parse(e.createdAt || '')) && Date.parse(e.createdAt || '') >= requested - 1000);
-        if (confirmed) { await save({[step.flag]:true,ifoodWorkflowAction:null,ifoodWorkflowActionAt:null,ifoodWorkflowActionState:null,ifoodWorkflowRetryAt:new Date()}); return; }
+        const scoped = this.verifiedIfoodEvents(events,m).filter(e=>Number.isFinite(Date.parse(e.createdAt || '')) && Date.parse(e.createdAt || '') >= requested - 1000);
+        const rank = steps.indexOf(step)+1;
+        // DDCR only establishes code eligibility, not physical arrival.
+        // Mark only milestones already performed locally, never fabricate timestamps.
+        const terminalEvents = scoped.filter(e=>this.ifoodTerminalCode(e.fullCode||e.code));
+        const terminalCodes = new Set(terminalEvents.map(e=>this.ifoodTerminalCode(e.fullCode||e.code)));
+        if (terminalCodes.size===1) {
+          const event=terminalEvents[0];
+          if (this.ifoodTerminalCode(event.fullCode||event.code)==='CONCLUDED') await this.finishDeliveryFromIfood(o,event);
+          else await this.cancelDeliveryFromIfood(o,event);
+          return;
+        }
+        let confirmedRank = Math.max(0,...scoped.flatMap(e=>[e.code,e.fullCode].map(c=>Math.max(this.ifoodProgressRank(c),step.codes.includes(String(c||'').toUpperCase())?rank:0))));
+        if (confirmedRank<rank && Date.now()-requested>=30000) {
+          // Read only. Generic order state is useful for terminal reconciliation;
+          // only explicit logistics milestones may acknowledge movement.
+          const external = await this.getIfoodConclusionStatus(o,m);
+          if (this.ifoodTerminalCode(external.status)) {
+            if (external.isConcluded) await this.finishDeliveryFromIfood(o,{merchantId:m,fullCode:'CONCLUDED'});
+            else await this.cancelDeliveryFromIfood(o,{merchantId:m,fullCode:'CANCELLED'});
+            return;
+          }
+          confirmedRank = Math.max(this.ifoodProgressRank(external.status),step.action==='dispatch' && ['DSP','DISPATCHED'].includes(external.status)?4:0);
+        }
+        if (confirmedRank>=rank) {
+          const flags:Record<string,boolean> = {};
+          steps.forEach((s,i)=>{if (i<confirmedRank && s.allowed) flags[s.flag]=true;});
+          await save({...flags,ifoodWorkflowAction:null,ifoodWorkflowActionAt:null,ifoodWorkflowActionState:null,ifoodWorkflowRetryAt:new Date()});
+          return;
+        }
         if (current.ifoodWorkflowActionState !== 'RETRY') {
-          await save({ifoodWorkflowRetryAt:new Date(Date.now()+15000),...(Date.now()-requested>180000?{ifoodWorkflowActionState:'UNCERTAIN'}:{})});
+          await save({ifoodWorkflowRetryAt:new Date(Date.now()+(Date.now()-requested>=30000?30000:15000)),...(Date.now()-requested>180000?{ifoodWorkflowActionState:'UNCERTAIN'}:{})});
           return;
         }
       }
@@ -731,7 +894,7 @@ export class DeliveryService implements OnModuleInit {
       if (!reserved.matchedCount) return;
       try {
         const response = await step.run();
-        if ([200,204].includes(response?.httpStatus)) await save({[step.flag]:true,ifoodWorkflowAction:null,ifoodWorkflowActionAt:null,ifoodWorkflowActionState:null,ifoodWorkflowRetryAt:new Date()});
+        if ([200,204].includes(response?.httpStatus) && response?.success!==false && response?.accepted!==false) await save({[step.flag]:true,ifoodWorkflowAction:null,ifoodWorkflowActionAt:null,ifoodWorkflowActionState:null,ifoodWorkflowRetryAt:new Date()});
         else await save({ifoodWorkflowActionState:'ACCEPTED',ifoodWorkflowRetryAt:new Date(Date.now()+15000)});
       } catch (error:any) {
         await save({ifoodWorkflowActionState:[401,429].includes(error?.ifoodHttpStatus)?'RETRY':'UNCERTAIN',ifoodWorkflowRetryAt:new Date(Date.now()+30000)});
@@ -833,6 +996,14 @@ export class DeliveryService implements OnModuleInit {
           status: 1,
         },
         options: {},
+      },
+      {
+        keys: { status: 1, ifoodTerminalRetryAt: 1, updatedAt: -1 },
+        options: { name: 'IDX_DELIVERIES_IFOOD_TERMINAL_RETRY', partialFilterExpression: {ifoodOrderId:{$type:'string'}} },
+      },
+      {
+        keys: { ifoodWorkflowV2: 1, isActive: 1, ifoodWorkflowRetryAt: 1 },
+        options: { name: 'IDX_DELIVERIES_IFOOD_WORKFLOW_RETRY', partialFilterExpression: {ifoodWorkflowV2:true} },
       },
       {
         keys: { ifoodOrderId: 1, ifoodMerchantId: 1 },
@@ -2200,7 +2371,11 @@ export class DeliveryService implements OnModuleInit {
   async cancelDeliveryFromIfood(orderId: string, event?: any) {
     const link = await this.ifoodOrderLinkService.findByIfoodOrderId(orderId, event?.merchantId || undefined);
     const delivery = await this.deliveryRepository.findOne({ where: link ? { id: link.deliveryId } : { ifoodOrderId: orderId, ...(event?.merchantId ? { ifoodMerchantId: event.merchantId } : {}) } as any });
-    if (!delivery) return; // evento persistido impede importação posterior
+    if (!delivery || delivery.menuFlowOrderId || (event?.merchantId && delivery.ifoodMerchantId && event.merchantId!==delivery.ifoodMerchantId)) return; // evento persistido impede importação posterior
+    if ([StatusDelivery.FINISHED,StatusDelivery.CANCELED].includes(delivery.status)) await this.reconcileClosedIfoodDelivery(delivery,{...event,fullCode:'CANCELLED'});
+    if (delivery.isActive && ![StatusDelivery.FINISHED,StatusDelivery.CANCELED].includes(delivery.status) && this.ifoodTerminalCode(delivery.ifoodStatus)==='CONCLUDED') {
+      this.logger.warn(`DIVERGENCIA_IFOOD_TERMINAL orderId=${orderId}: cancelamento após conclusão registrada; conferência necessária.`); return;
+    }
     if (delivery.status === StatusDelivery.FINISHED) { this.logger.warn(`DIVERGENCIA_IFOOD_CANCELAMENTO orderId=${orderId} entrega já concluída; conferência necessária.`); return; }
     if (delivery.status === StatusDelivery.CANCELED) {
       if (delivery.ifoodCancellationRefundPending) {
@@ -2210,9 +2385,11 @@ export class DeliveryService implements OnModuleInit {
       return;
     }
     const code = event?.fullCode || event?.code || 'CANCELLED';
+    const ts = Date.parse(String(event?.createdAt||''));
     const result = await this.deliveryRepository.updateOne({ id: delivery.id, status: delivery.status, isActive: delivery.isActive } as any,
       { $set: { status: StatusDelivery.CANCELED, isActive: false, ifoodStatus: code, externalStatus: code,
-        logisticsStatus: code, ifoodCancellationPending:false, ifoodFinalizationPending:false, ifoodCancellationRefundPending:true, updatedAt: addHours(new Date(), -3),
+        logisticsStatus: code, ...this.clearIfoodWorkflow(), ifoodCancellationRefundPending:true,
+        ifoodLastEventCode:'CAN',ifoodLastEventFullCode:'CANCELLED',...(Number.isFinite(ts)?{ifoodLastEventAt:new Date(ts)}:{}), updatedAt: addHours(new Date(), -3),
         observation: [delivery.observation, `Cancelamento iFood: ${code} | OrderId: ${orderId}`].filter(Boolean).join(' | ') } } as any);
     if (!result.modifiedCount) throw new ConflictException('Entrega mudou durante cancelamento iFood.');
     const updated = await this.deliveryRepository.findOneByOrFail({ id: delivery.id });
@@ -2374,9 +2551,15 @@ export class DeliveryService implements OnModuleInit {
   async finishDeliveryFromIfood(orderId: string, event?: any) {
     const link = await this.ifoodOrderLinkService.findByIfoodOrderId(orderId, event?.merchantId || undefined);
     const delivery = await this.deliveryRepository.findOne({ where: link ? { id: link.deliveryId } : { ifoodOrderId: orderId, ...(event?.merchantId ? { ifoodMerchantId: event.merchantId } : {}) } as any });
-    if (!delivery || !delivery.isActive || delivery.status === StatusDelivery.FINISHED || delivery.status === StatusDelivery.CANCELED) return;
+    if (!delivery || delivery.menuFlowOrderId || (event?.merchantId && delivery.ifoodMerchantId && event.merchantId!==delivery.ifoodMerchantId)) return;
+    if ([StatusDelivery.FINISHED,StatusDelivery.CANCELED].includes(delivery.status)) {
+      await this.reconcileClosedIfoodDelivery(delivery,{...event,fullCode:'CONCLUDED'}); return;
+    }
+    if (!delivery.isActive || this.ifoodTerminalCode(delivery.ifoodStatus)==='CANCELLED') return;
     const code = event?.fullCode || event?.code || 'CONCLUDED';
-    const fields = { ifoodStatus: code, externalStatus: code, logisticsStatus: code, ifoodFinalizationPending:false, ifoodCancellationPending:false, updatedAt: addHours(new Date(), -3) };
+    const ts = Date.parse(String(event?.createdAt||''));
+    const fields = { ifoodStatus: code, externalStatus: code, logisticsStatus: code, ...this.clearIfoodWorkflow(),
+      ifoodLastEventCode:'CON',ifoodLastEventFullCode:'CONCLUDED',...(Number.isFinite(ts)?{ifoodLastEventAt:new Date(ts)}:{}), updatedAt: addHours(new Date(), -3) };
     const canFinish = Boolean(delivery.motoboy?.id && delivery.onCoursedAt && delivery.arrivedAtStoreAt && delivery.collectedAt && delivery.arrivedAtDestinationAt &&
       [StatusDelivery.ARRIVED_AT_DESTINATION, StatusDelivery.AWAITING_CODE].includes(delivery.status) &&
       this.hasValidIfoodPayout(delivery));
@@ -2622,9 +2805,11 @@ export class DeliveryService implements OnModuleInit {
 
     const externalCode = String(
       event?.fullCode || event?.code || event?.metadata?.status || '',
-    ).trim();
-    if (!externalCode || [StatusDelivery.FINISHED, StatusDelivery.CANCELED].includes(delivery.status)) return;
-    if (['CAN','CANCELLED','CON','CONCLUDED'].includes(delivery.ifoodStatus) && !['CAN','CANCELLED'].includes(externalCode)) return;
+    ).trim().toUpperCase();
+    if (!externalCode || delivery.menuFlowOrderId || (event?.merchantId && delivery.ifoodMerchantId && event.merchantId!==delivery.ifoodMerchantId) || [StatusDelivery.FINISHED, StatusDelivery.CANCELED].includes(delivery.status)) return;
+    if (this.ifoodTerminalCode(delivery.ifoodStatus) && !this.ifoodTerminalCode(externalCode)) return;
+    // Terminal updates are applied atomically with workflow cleanup by the terminal handlers.
+    if (this.ifoodTerminalCode(externalCode)) return;
 
     const timestamp = Date.parse(String(event?.createdAt || ''));
     const terminal = ['CAN','CANCELLED','CON','CONCLUDED'].includes(externalCode);
@@ -2635,6 +2820,8 @@ export class DeliveryService implements OnModuleInit {
     const result = await this.deliveryRepository.updateOne(condition,
       { $set: { ifoodStatus: externalCode, externalStatus: externalCode, logisticsStatus: externalCode,
         ifoodLastEventCode:event?.code || null, ifoodLastEventFullCode:event?.fullCode || null,
+        ...(delivery.ifoodWorkflowV2 && this.ifoodProgressRank(externalCode)>0 ? {ifoodWorkflowRetryAt:new Date()} : {}),
+        ...(['DDCR','DELIVERY_DROP_CODE_REQUESTED'].includes(externalCode) && ['POLLING','WEBHOOK_VERIFIED'].includes(event?.verifiedSource) && delivery.status===StatusDelivery.ARRIVED_AT_DESTINATION ? {status:StatusDelivery.AWAITING_CODE} : {}),
         ...(Number.isFinite(timestamp) && (!delivery.ifoodLastEventAt || timestamp>=new Date(delivery.ifoodLastEventAt).getTime()) ? {ifoodLastEventAt:new Date(timestamp)} : {}) } } as any);
     if (!result.matchedCount) throw new ConflictException('Evento iFood concorrente; será reprocessado.');
     const updated = await this.deliveryRepository.findOneByOrFail({ id: delivery.id });
@@ -2721,6 +2908,7 @@ export class DeliveryService implements OnModuleInit {
 
     const { internalId, id, ...setPayload } = persistable;
     this.preserveIfoodEventFields(setPayload, currentDelivery);
+    if (currentDelivery.ifoodOrderId && !currentDelivery.menuFlowOrderId && persistable.status===StatusDelivery.FINISHED && this.ifoodTerminalCode(currentDelivery.ifoodStatus)==='CONCLUDED') Object.assign(setPayload,this.clearIfoodWorkflow());
 
     void internalId;
     void id;
