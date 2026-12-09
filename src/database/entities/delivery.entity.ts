@@ -178,8 +178,8 @@ export class DeliveryEntity {
   @Column({ nullable: true })
   ifoodFinalizationPending?: boolean;
 
-  // Operational release is not financial finalization. Only confirmed code
-  // verification may set this marker; terminal reconciliation owns FINISHED.
+  // Legacy 2.3 operational release marker. 2.4 uses verified code for local
+  // FINISHED and reconciles external terminal status independently.
   @Column({ nullable: true })
   ifoodOperationallyReleased?: boolean;
 
