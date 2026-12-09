@@ -1,4 +1,4 @@
-import { IsBoolean, IsEnum, IsOptional, IsString } from 'class-validator';
+import { IsBoolean, IsEnum, IsIn, IsOptional, IsString } from 'class-validator';
 import {
   StatusDelivery,
   PaymentType,
@@ -28,6 +28,11 @@ export class UpdateDeliveryDto {
   @IsString()
   @IsOptional()
   motoboyId?: string;
+
+  // Explicit administrative acknowledgement, not a persisted delivery field.
+  @IsIn(['CONFIRMO_TRANSFERENCIA_FISICA_SE_COLETADO'])
+  @IsOptional()
+  ifoodHandoffConfirmation?: string;
 
   @IsString()
   @IsOptional()
