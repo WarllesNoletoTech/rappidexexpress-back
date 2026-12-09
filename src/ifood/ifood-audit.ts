@@ -1,0 +1,49 @@
+import { StatusDelivery } from '../shared/constants/enums.constants';
+
+// Read-only audit. Never repairs a financial snapshot or advances an order.
+export function auditCreditBalance(company: {ifoodOrdersReleased?:number; ifoodOrdersUsed?:number; ifoodOrdersAvailable?:number}) {
+  const released=company.ifoodOrdersReleased ?? 0, used=company.ifoodOrdersUsed ?? 0, available=company.ifoodOrdersAvailable ?? 0;
+  return {released,used,available,consistent:[released,used,available].every(n=>Number.isSafeInteger(n)&&n>=0)&&released===used+available};
+}
+export interface AuditDelivery {
+  id:string; ifoodOrderId?:string; ifoodMerchantId?:string; ifoodDisplayId?:string; status:string;
+  ifoodStatus?:string; ifoodWorkflowAction?:string; ifoodWorkflowActionState?:string;
+  ifoodCancellationPending?:boolean; ifoodFinalizationPending?:boolean; ifoodCancellationRefundPending?:boolean;
+  feeResolutionStatus?:string; establishmentDeliveryCharge?:number; motoboyDeliveryFee?:number;
+  motoboy?:{id?:string}; manualFinishedAt?:Date; createdAt?:Date;
+}
+export interface AuditCredit {orderId?:string; operationType:string; amount:number;}
+export interface AuditLink {ifoodOrderId:string; merchantId:string; deliveryId:string;}
+const money=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&Math.abs(v*100-Math.round(v*100))<1e-6;
+export function auditDelivery(row:AuditDelivery, credits:AuditCredit[], links:AuditLink[], consumed:Set<string>, refunded:Set<string>) {
+  const issues:string[]=[];
+  const orderId=row.ifoodOrderId||'';
+  const records=credits.filter(c=>c.orderId===orderId);
+  const consumes=records.filter(c=>c.operationType==='CONSUME');
+  const refunds=records.filter(c=>c.operationType==='REFUND');
+  const hasConsume=consumed.has(orderId)||consumes.length>0;
+  const hasRefund=refunded.has(orderId)||refunds.length>0;
+  const matching=links.filter(l=>l.ifoodOrderId===orderId&&l.merchantId===row.ifoodMerchantId);
+  if (!matching.some(l=>l.deliveryId===row.id)) issues.push('Vínculo ausente ou divergente');
+  if (matching.length>1) issues.push('Vínculos duplicados');
+  if (row.ifoodWorkflowAction) issues.push(`Ação externa pendente: ${row.ifoodWorkflowActionState||'sem confirmação'}`);
+  if (row.ifoodCancellationPending) issues.push('Cancelamento pendente');
+  if (row.ifoodFinalizationPending) issues.push('Finalização pendente');
+  if (row.ifoodCancellationRefundPending) issues.push('Estorno pendente');
+  const external=String(row.ifoodStatus||'').toUpperCase();
+  const canceled=row.status===StatusDelivery.CANCELED;
+  const finished=row.status===StatusDelivery.FINISHED;
+  if ((canceled&&!['CAN','CANCELLED'].includes(external))||(!canceled&&['CAN','CANCELLED'].includes(external))) issues.push('Divergência de cancelamento');
+  if ((finished&&!['CON','CONCLUDED'].includes(external)&&!row.manualFinishedAt)||(!finished&&['CON','CONCLUDED'].includes(external))) issues.push('Divergência de conclusão');
+  if (finished&&!row.motoboy?.id) issues.push('Finalizado sem motoboy');
+  if (!hasConsume) issues.push('Consumo de crédito não localizado');
+  if (hasRefund&&!hasConsume) issues.push('Estorno sem consumo localizado');
+  if (hasRefund&&!canceled) issues.push('Estorno em entrega não cancelada');
+  if (consumes.length>1||refunds.length>1||[...consumes,...refunds].some(c=>c.amount!==1)) issues.push('Histórico de crédito divergente');
+  if ((consumed.has(orderId)&&!consumes.length)||(refunded.has(orderId)&&!refunds.length)) issues.push('Marcador sem histórico de crédito');
+  if (canceled&&hasConsume&&!hasRefund) issues.push('Cancelado sem estorno localizado — conferir regra aplicável');
+  const charge=row.establishmentDeliveryCharge, payout=row.motoboyDeliveryFee;
+  const validFee=row.feeResolutionStatus!=='PENDING'&&money(charge)&&money(payout)&&payout<=charge;
+  if (!validFee) issues.push('Tarifa ou repasse pendente/inconsistente');
+  return {id:row.id,orderId,displayId:row.ifoodDisplayId||orderId,merchantId:row.ifoodMerchantId||'',status:row.status,externalStatus:external,action:row.ifoodWorkflowAction||'',createdAt:row.createdAt,issues,consumed:hasConsume,refunded:hasRefund,charge:validFee?charge:null,payout:validFee?payout:null,finished,manualFinished:!!row.manualFinishedAt};
+}

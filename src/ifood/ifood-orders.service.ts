@@ -757,8 +757,7 @@ export class IfoodOrdersService {
     }
 
     if (normalizedMerchantId) {
-      const mappedUser = await this.userRepository.findOne({
-        where: {
+      const merchantFilter = {
           useIfoodIntegration: true,
           type: { $in: [UserType.SHOPKEEPER, UserType.SHOPKEEPERADMIN] },
           $or: [
@@ -773,13 +772,20 @@ export class IfoodOrdersService {
             },
           ],
           isActive: true,
-        } as any,
+        };
+      const mappedUser = await this.userRepository.findOne({
+        where: merchantFilter as any,
         order: {
           updatedAt: 'DESC',
         },
       });
 
       if (mappedUser?.id) {
+        const conflicting = await this.userRepository.findOne({where:{...merchantFilter,id:{$ne:mappedUser.id}} as any});
+        if (conflicting?.id && conflicting.id !== mappedUser.id) {
+          this.logger.error(`Merchant iFood com mais de uma empresa ativa: ${normalizedMerchantId}. Importação bloqueada para conciliação.`);
+          return null;
+        }
         return mappedUser.id;
       }
     }

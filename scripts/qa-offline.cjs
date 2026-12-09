@@ -55,19 +55,19 @@ const {CityService}=require(path.join(ROOT,'city/city.service.ts'));
 const {UserType,StatusDelivery}=require(path.join(ROOT,'shared/constants/enums.constants.ts'));
 const CITY_ID='aaaaaaaaaaaaaaaaaaaaaaaa', OTHER_CITY_ID='bbbbbbbbbbbbbbbbbbbbbbbb';
 const city={id:new ObjectId(CITY_ID),name:'Imperatriz',state:'MA',feeMode:'neighborhood',
-    platformServiceFee:3,deliveryFeeValue:10,pixKey:'pix-cidade-teste', feeModeActivatedAt:new Date('2026-11-01T00:00:00.000Z'),
+    platformServiceFee:0,deliveryValue:'7,00',deliveryFeeValue:10,pixKey:'pix-cidade-teste', feeModeActivatedAt:new Date('2026-11-01T00:00:00.000Z'),
     neighborhoods:[{id:'b1',name:'Bacuri',active:true,motoboyFee:6},{id:'b2',name:'Vila Lobão',active:false}]};
 const store={id:'loja-1',name:'Ponto Burguer',cityId:CITY_ID,type:UserType.SHOPKEEPER,
-    neighborhoodRates:[{neighborhoodId:'b1',enabled:true,deliveryFee:8}]};
+    neighborhoodRates:[{neighborhoodId:'b1',enabled:true,deliveryFee:8,motoboyFee:5}]};
 const driver={id:'motoboy-1',name:'Davi',cityId:CITY_ID,type:UserType.MOTOBOY,isActive:true};
 const admin={id:'admin-1',type:UserType.ADMIN,cityId:CITY_ID};
 const adminOther={id:'admin-2',type:UserType.ADMIN,cityId:OTHER_CITY_ID};
 const repoCities={findOne:async({where})=>String(where?._id)===CITY_ID?city:null,updateOne:async()=>({modifiedCount:1})};
-let deliveryRow={id:'delivery-1',feeResolutionStatus:'PENDING',addressNeighborhood:'',establishment:{id:store.id,cityId:CITY_ID}};
+let deliveryRow={id:'delivery-1',isActive:true,feeResolutionStatus:'PENDING',addressNeighborhood:'',establishment:{id:store.id,cityId:CITY_ID}};
 const repoUsers={findOne:async({where})=>[store,driver].find(u=>Object.entries(where||{}).every(([k,v])=>u[k]===v))||null,
     updateOne:async(_filter,operation)=>{store.neighborhoodRates=operation.$set.neighborhoodRates;return {modifiedCount:1}}};
 const repoDeliveries={findOne:async({where})=>where.id===deliveryRow.id?deliveryRow:null,
-    updateOne:async(filter,operation)=>{if(filter.feeResolutionStatus!==deliveryRow.feeResolutionStatus)return {modifiedCount:0};Object.assign(deliveryRow,operation.$set);return {modifiedCount:1}}};
+    updateOne:async(filter,operation)=>{if(filter.feeResolutionStatus && filter.feeResolutionStatus!==deliveryRow.feeResolutionStatus)return {modifiedCount:0};if(filter.isActive && !deliveryRow.isActive)return {modifiedCount:0};Object.assign(deliveryRow,operation.$set);return {modifiedCount:1}}};
 const regions=new RegionsService(repoCities,repoUsers,repoDeliveries);
 
 test('Normalização e centavos brasileiros (Bacuri / Vila Lobão)',()=>{
@@ -76,9 +76,9 @@ test('Normalização e centavos brasileiros (Bacuri / Vila Lobão)',()=>{
   assert.throws(()=>amount('8,999'),BadRequestException);
   assert.throws(()=>amount(-1),BadRequestException);
 });
-test('Tarifa da loja INCLUI a retenção administrativa; a diferença paga o motoboy',()=>{
+test('V9: taxa integral e repasse independentes por estabelecimento',()=>{
   const result=regions.calculate(city,store,'bacuri');
-  assert.equal(result.neighborhoodDeliveryFee,8);assert.equal(result.motoboyDeliveryFee,5);assert.equal(result.platformServiceFee,3);
+  assert.equal(result.neighborhoodDeliveryFee,8);assert.equal(result.motoboyDeliveryFee,5);assert.equal(result.platformServiceFee,0);
   assert.equal(result.establishmentDeliveryCharge,8);assert.equal(result.feeResolutionStatus,'RESOLVED');
   assert.equal(regions.calculate(city,store,'Vila Lobão').feeResolutionStatus,'PENDING');
   assert.equal(regions.calculate(city,store,'bairro desconhecido').feeResolutionStatus,'PENDING');
@@ -175,7 +175,7 @@ test('Troca de taxa fixa para bairro redefine o marco temporal; centavos inváli
   await assert.rejects(service.updateCity(CITY_ID,{platformServiceFee:3.333},admin),UnauthorizedException);
   await service.updateCity(CITY_ID,{feeMode:'neighborhood',platformServiceFee:3},admin);
   assert.equal(saved.feeMode,'neighborhood');
-  assert.equal(saved.platformServiceFee,3);
+  assert.equal(saved.platformServiceFee,0);
   assert.ok(saved.feeModeActivatedAt.getTime()>Date.parse('2025-01-01T00:00:00Z'));
   const switchedAt=saved.feeModeActivatedAt;
   await service.updateCity(CITY_ID,{platformServiceFee:4},admin);
@@ -233,43 +233,46 @@ test('Pedidos PENDING continuam bloqueando o fechamento após retornar a taxa fi
   finally{city.feeMode=oldMode;}
 });
 
-test('Regularização após mudança para taxa fixa mantém adicional original do pedido',async()=>{
+test('V9: regularização pendente em taxa fixa usa os valores fixos vigentes',async()=>{
   const oldMode=city.feeMode,oldFee=city.platformServiceFee;
   const originalDelivery=deliveryRow;
   city.feeMode='fixed';city.platformServiceFee=4;
-  deliveryRow={id:'delivery-old-pending',feeResolutionStatus:'PENDING',platformServiceFee:3,
+  deliveryRow={id:'delivery-old-pending',isActive:true,feeResolutionStatus:'PENDING',platformServiceFee:3,
     establishment:{id:store.id,cityId:CITY_ID}};
   try{
     const snapshot=await regions.resolveFee(CITY_ID,deliveryRow.id,'b1',admin);
-    assert.equal(snapshot.platformServiceFee,3);
-    assert.equal(snapshot.establishmentDeliveryCharge,8);
+    assert.equal(snapshot.platformServiceFee,0);
+    assert.equal(snapshot.establishmentDeliveryCharge,10);
+    assert.equal(snapshot.motoboyDeliveryFee,7);
   }finally{city.feeMode=oldMode;city.platformServiceFee=oldFee;deliveryRow=originalDelivery;}
 });
 
-test('Bairro não permite configurar repasse manual antigo',async()=>{
+test('V9: valores municipais legados não alteram repasse da loja',async()=>{
   await assert.rejects(regions.updateNeighborhood(CITY_ID,'b1',{id:store.id,type:UserType.SHOPKEEPER,cityId:CITY_ID},{motoboyFee:9}),UnauthorizedException);
-  await assert.rejects(regions.updateNeighborhood(CITY_ID,'b1',admin,{motoboyFee:7.5}),BadRequestException);
+  await regions.updateNeighborhood(CITY_ID,'b1',admin,{motoboyFee:7.5});
   assert.equal(regions.calculate(city,store,'Bacuri').motoboyDeliveryFee,5);
 });
-test('Retenção de R$ 3 de R$ 10 resulta em R$ 7 ao motoboy',()=>{
-  const newStore={...store,neighborhoodRates:[{neighborhoodId:'b1',enabled:true,deliveryFee:10}]};
+test('V9: duas lojas têm tarifas e repasses diferentes para o mesmo bairro',()=>{
+  const newStore={...store,neighborhoodRates:[{neighborhoodId:'b1',enabled:true,deliveryFee:10,motoboyFee:7}]};
   const snapshot=regions.calculate(city,newStore,'Bacuri');
   assert.equal(snapshot.establishmentDeliveryCharge,10);
-  assert.equal(snapshot.platformServiceFee,3);
+  assert.equal(snapshot.platformServiceFee,0);
   assert.equal(snapshot.motoboyDeliveryFee,7);
   assert.equal(snapshot.neighborhoodDeliveryFee,10);
+  assert.equal(regions.calculate(city,store,'Bacuri').motoboyDeliveryFee,5);
 });
-test('Tarifa inferior ao custo administrativo é bloqueada na loja e fica PENDING no cálculo',async()=>{
-  await assert.rejects(regions.setRates(CITY_ID,store.id,admin,[{neighborhoodId:'b1',enabled:true,deliveryFee:2.99}]),BadRequestException);
-  assert.equal(regions.calculate(city,{...store,neighborhoodRates:[{neighborhoodId:'b1',enabled:true,deliveryFee:2.99}]},'Bacuri').feeResolutionStatus,'PENDING');
-  assert.equal(regions.calculate(city,{...store,neighborhoodRates:[{neighborhoodId:'b1',enabled:true,deliveryFee:3}]},'Bacuri').motoboyDeliveryFee,0);
+test('V9: bloqueia repasse superior à taxa ou ausente, aceita zero explicitamente cadastrado',async()=>{
+  await assert.rejects(regions.setRates(CITY_ID,store.id,admin,[{neighborhoodId:'b1',enabled:true,deliveryFee:2.99,motoboyFee:3}]),BadRequestException);
+  assert.equal(regions.calculate(city,{...store,neighborhoodRates:[{neighborhoodId:'b1',enabled:true,deliveryFee:3}]},'Bacuri').feeResolutionStatus,'PENDING');
+  assert.equal(regions.calculate(city,{...store,neighborhoodRates:[{neighborhoodId:'b1',enabled:true,deliveryFee:3,motoboyFee:0}]},'Bacuri').motoboyDeliveryFee,0);
 });
-test('Alterar a taxa administrativa só afeta novos snapshots; histórico não recalcula',()=>{
+test('V9: alteração da tabela de loja não recalcula snapshot anterior nem usa adicional municipal',()=>{
   const previous=regions.calculate(city,store,'Bacuri');
-  const newer=regions.calculate({...city,platformServiceFee:4},store,'Bacuri');
+  const newer=regions.calculate({...city,platformServiceFee:4},{...store,neighborhoodRates:[{neighborhoodId:'b1',enabled:true,deliveryFee:8,motoboyFee:4}]},'Bacuri');
   assert.equal(previous.motoboyDeliveryFee,5);
   assert.equal(newer.motoboyDeliveryFee,4);
-  assert.equal(previous.platformServiceFee,3);
+  assert.equal(previous.platformServiceFee,0);
+  assert.equal(newer.platformServiceFee,0);
   assert.equal(previous.establishmentDeliveryCharge,newer.establishmentDeliveryCharge);
 });
 
@@ -292,97 +295,35 @@ test('Sugestões não repetem acentos nem confundem nome da cidade com bairro',(
   ],'Palmas');
   assert.deepEqual(names,['Bacuri','Vila Lobão']);
 });
-test('Importação automática só acrescenta bairros e mantém ID, repasse e status existentes',async()=>{
-  const originals=city.neighborhoods.map(n=>({...n}));
-  const oldSuggestions=regions.suggestions;
-  const oldUpdate=repoCities.updateOne;
+test('V8/V9: cadastro manual CSV acrescenta bairros e mantém IDs e tarifas existentes',async()=>{
+  const originals=city.neighborhoods.map(n=>({...n}));const oldUpdate=repoCities.updateOne;
   try{
-    regions.suggestions=async()=>({names:['Bacuri','Jardim das Flores','VILA LOBAO'],source:'OpenStreetMap',warning:'Fonte parcial.'});
     repoCities.updateOne=async(_filter,op)=>{city.neighborhoods=op.$set.neighborhoods;return {modifiedCount:1}};
-    const added=await regions.autoImport(CITY_ID,admin);
-    assert.equal(added.added,1);
-    assert.equal(added.neighborhoods.length,3);
-    assert.deepEqual(added.neighborhoods.slice(0,2),originals);
-    assert.equal((await regions.autoImport(CITY_ID,admin)).added,0);
-    await assert.rejects(regions.autoImport(CITY_ID,adminOther),UnauthorizedException);
-  }finally{
-    city.neighborhoods=originals;
-    regions.suggestions=oldSuggestions;
-    repoCities.updateOne=oldUpdate;
-  }
+    const added=await regions.addMany(CITY_ID,admin,['Bacuri','Jardim das Flores','VILA LOBAO']);
+    assert.equal(added.added,1);assert.deepEqual(city.neighborhoods.slice(0,2),originals);
+    assert.equal((await regions.addMany(CITY_ID,admin,['Jardim das Flores'])).added,0);
+    await assert.rejects(regions.addMany(CITY_ID,adminOther,['Outro']),UnauthorizedException);
+  }finally{city.neighborhoods=originals;repoCities.updateOne=oldUpdate;}
 });
-test('Serviço de mapas vazio não elimina bairros cadastrados',async()=>{
-  const originalSuggestions=regions.suggestions;
-  try{
-    regions.suggestions=async()=>({names:[],source:'OpenStreetMap',warning:'Sem resultado'});
-    const result=await regions.autoImport(CITY_ID,admin);
-    assert.equal(result.added,0);
-    assert.deepEqual(result.neighborhoods,city.neighborhoods);
-  }finally{regions.suggestions=originalSuggestions;}
+test('V8: lote vazio é rejeitado e não elimina bairros',async()=>{
+  const originals=city.neighborhoods;await assert.rejects(regions.addMany(CITY_ID,admin,[]),BadRequestException);assert.deepEqual(city.neighborhoods,originals);
 });
-test('Bairro editado não reaparece com o nome anterior em nova sincronização',async()=>{
-  const originals=city.neighborhoods.map(n=>({...n}));
-  const oldUpdate=repoCities.updateOne;
-  const oldSuggestions=regions.suggestions;
+test('V9: nome antigo do bairro permanece alias e impede duplicação no CSV',async()=>{
+  const originals=city.neighborhoods.map(n=>({...n}));const oldUpdate=repoCities.updateOne;
   try{
     repoCities.updateOne=async(_filter,op)=>{city.neighborhoods=op.$set.neighborhoods;return {modifiedCount:1}};
     await regions.updateNeighborhood(CITY_ID,'b1',admin,{name:'Bacuri Norte'});
-    assert.equal(city.neighborhoods[0].name,'Bacuri Norte');
     assert.ok(city.neighborhoods[0].aliases.includes('Bacuri'));
-    regions.suggestions=async()=>({names:['Bacuri','Bacuri Norte'],source:'OpenStreetMap',warning:'Parcial'});
-    const result=await regions.autoImport(CITY_ID,admin);
-    assert.equal(result.added,0);
-    assert.equal(result.neighborhoods.length,2);
-    assert.equal(result.neighborhoods[0].motoboyFee,6);
-  }finally{
-    city.neighborhoods=originals;
-    repoCities.updateOne=oldUpdate;
-    regions.suggestions=oldSuggestions;
-  }
+    assert.equal((await regions.addMany(CITY_ID,admin,['Bacuri','Bacuri Norte'])).added,0);
+    assert.equal(regions.calculate(city,store,'Bacuri Norte').motoboyDeliveryFee,5);
+    assert.equal(regions.calculate(city,store,'Bacuri').motoboyDeliveryFee,5);
+  }finally{city.neighborhoods=originals;repoCities.updateOne=oldUpdate;}
 });
-
-// Fluxo de escolha da cidade no OpenStreetMap, com APIs externas simuladas.
-test('Busca de cidade retorna candidatos de municípios do Brasil e ignora ruas e países incorretos',async()=>{
-  const before=mockAxiosGet;
-  const candidate={osm_type:'relation',osm_id:1234,name:'Palmas',addresstype:'city',
-    display_name:'Palmas, Tocantins, Brasil',address:{city:'Palmas',state:'Tocantins',country_code:'br'},
-    boundingbox:['-10.5','-9.5','-48.5','-47.5']};
-  try{
-    mockAxiosGet=async(url)=>({data:[candidate,{...candidate,osm_id:5678,addresstype:'road',address:{road:'Rua',country_code:'br'}},
-      {...candidate,osm_id:2222,address:{city:'Palmas',country_code:'ar'}}]});
-    const result=await regions.municipalityOptions(CITY_ID,admin,'Palmas, TO');
-    assert.equal(result.options.length,1);
-    assert.equal(result.options[0].id,'R1234');
-    assert.ok(isBrazilianMunicipality(candidate));assert.equal(osmMunicipalityKey(candidate),'R1234');
-    await assert.rejects(regions.municipalityOptions(CITY_ID,adminOther,'Palmas'),UnauthorizedException);
-  }finally{mockAxiosGet=before;}
+test('V8: rotas automáticas de municípios/bairros removidas deliberadamente',()=>{
+  const controller=fs.readFileSync(path.join(ROOT,'regions/regions.controller.ts'),'utf8');
+  assert.equal(typeof regions.autoImport,'undefined');assert.equal(typeof regions.municipalityOptions,'undefined');assert.doesNotMatch(controller,/autoImport|municipalityOptions|suggestions/);
 });
-test('Sincronização da cidade explicitamente escolhida consulta origem validada e só adiciona novos bairros',async()=>{
-  const beforeGet=mockAxiosGet,beforePost=mockAxiosPost;
-  const oldUpdate=repoCities.updateOne;
-  const oldList=city.neighborhoods.map(n=>({...n}));
-  const candidate={osm_type:'relation',osm_id:1234,name:'Palmas',addresstype:'city',
-    display_name:'Palmas, Tocantins, Brasil',address:{city:'Palmas',state:'Tocantins',country_code:'br'},
-    boundingbox:['-10.5','-9.5','-48.5','-47.5']};
-  try{
-    mockAxiosGet=async(url,opts)=>{
-      if(!url.endsWith('/lookup'))throw new Error('endpoint não esperado');
-      assert.equal(opts.params.osm_ids,'R1234');return {data:[candidate]};
-    };
-    mockAxiosPost=async(url,body)=>{
-      assert.match(body,/area%3A3600001234/);
-      return {data:{elements:[{tags:{name:'Bacuri'}},{tags:{name:'Aureny III'}}]}};
-    };
-    repoCities.updateOne=async(_filter,op)=>{Object.assign(city,op.$set);return {modifiedCount:1}};
-    const result=await regions.autoImport(CITY_ID,admin,'R1234');
-    assert.equal(result.added,1);
-    assert.equal(city.neighborhoodOsmSourceId,'R1234');
-    assert.ok(city.neighborhoodOsmSourceLabel.includes('Palmas'));
-    assert.ok(result.neighborhoods.some(n=>n.name==='Aureny III'));
-    assert.equal((await regions.autoImport(CITY_ID,admin,'R1234')).added,0);
-    await assert.rejects(regions.autoImport(CITY_ID,admin,'not-valid'),BadRequestException);
-  }finally{
-    mockAxiosGet=beforeGet;mockAxiosPost=beforePost;
-    city.neighborhoods=oldList;delete city.neighborhoodOsmSourceId;delete city.neighborhoodOsmSourceLabel;repoCities.updateOne=oldUpdate;
-  }
+test('V9: lote CSV inválido não grava parcialmente e tarifa de outra cidade é rejeitada',async()=>{
+  const originals=city.neighborhoods;await assert.rejects(regions.addMany(CITY_ID,admin,['Novo',{name:''}]),BadRequestException);assert.deepEqual(city.neighborhoods,originals);
+  await assert.rejects(regions.setRates(CITY_ID,store.id,admin,[{neighborhoodId:'fora',enabled:true,deliveryFee:10,motoboyFee:7}]),BadRequestException);
 });
