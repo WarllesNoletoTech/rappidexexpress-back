@@ -44,11 +44,11 @@ export class IfoodEventService implements OnModuleInit {
     return Array.isArray(events) ? events : [];
   }
 
-  async hasDeliveryDropCodeRequested(orderId: string, merchantId?: string | null) {
+  async hasDeliveryDropCodeRequested(orderId: string, merchantId?: string | null, requireVerified = false) {
     const events = await this.findByOrderId(orderId);
 
     return events.some(
-      (event) => (!merchantId || event.merchantId === merchantId) && (event?.fullCode === 'DELIVERY_DROP_CODE_REQUESTED' || event?.code === 'DDCR'),
+      (event) => (!merchantId || event.merchantId === merchantId) && (!requireVerified || ['POLLING','WEBHOOK_VERIFIED'].includes(event.verifiedSource)) && (event?.fullCode === 'DELIVERY_DROP_CODE_REQUESTED' || event?.code === 'DDCR'),
     );
   }
 

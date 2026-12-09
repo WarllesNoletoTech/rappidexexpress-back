@@ -24,6 +24,7 @@ export class IfoodAutoPollingService implements OnModuleInit, OnModuleDestroy {
   private intervalRef: NodeJS.Timeout | null = null;
   private lastCycleStartedAt: number | null = null;
   private isPollingCycleRunning = false;
+  private isImportReplayRunning = false;
   private metrics = {
     eventsReceived: 0,
     eventsAcked: 0,
@@ -197,10 +198,15 @@ export class IfoodAutoPollingService implements OnModuleInit, OnModuleDestroy {
         `ACK enviado ao iFood e confirmado localmente: ${polledEventIds.length + pendingRetryIds.length}`,
       );
 
-      await this.webhookService?.drain();
-      await this.ifoodImportService.retryPendingImportsForActiveMerchants?.(
-        150,
-      );
+      // Events are durable and ACKed. Do not delay the next 30s polling cycle
+      // for import or reconciliation network calls. The drain has its own locks.
+      void this.webhookService?.drain().catch(error => this.logger.error(`Fila de status iFood: ${error?.message || error}`));
+      if (!this.isImportReplayRunning) {
+        this.isImportReplayRunning = true;
+        void Promise.resolve(this.ifoodImportService.retryPendingImportsForActiveMerchants?.(150))
+          .catch(error => this.logger.error(`Reimportação iFood: ${error?.message || error}`))
+          .finally(() => { this.isImportReplayRunning = false; });
+      }
 
       const uniqueMerchants = Array.from(
         new Set(
