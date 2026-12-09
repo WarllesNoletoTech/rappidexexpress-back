@@ -123,6 +123,12 @@ export class UserEntity {
   @Column({ default: 0 })
   ifoodOrdersAvailable: number;
 
+  @Column({ nullable: true })
+  ifoodCreditConsumedOrderIds?: string[];
+
+  @Column({ nullable: true })
+  ifoodCreditRefundedOrderIds?: string[];
+
   @Column({ default: false })
   menuFlowEnabled: boolean;
 

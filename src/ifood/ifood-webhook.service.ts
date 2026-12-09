@@ -25,21 +25,28 @@ export class IfoodWebhookService implements OnModuleInit, OnModuleDestroy {
       const events = records.map(r => ({...r, id: r.eventId}));
       const terminalPriority = (e: any) => e.code === 'CAN' || e.fullCode === 'CANCELLED' ? 0 : 1;
       events.sort((a,b) => terminalPriority(a)-terminalPriority(b));
-      await this.ifoodImportService.importFromEvents(events);
+      const pendingImports = await this.ifoodImportService.importFromEvents(events);
       for (const event of events) {
         try {
+          if (pendingImports?.has(event.orderId) && this.ifoodImportService.isEligibleImportEvent(event)) {
+            await this.ifoodEventService.deferProcessing(event.id);
+            continue;
+          }
           await this.deliveryService.updateExternalIfoodStatus(event.orderId, event);
           if (event.code === 'CAN' || event.fullCode === 'CANCELLED')
             await this.deliveryService.cancelDeliveryFromIfood(event.orderId, event);
           else if (event.code === 'CON' || event.fullCode === 'CONCLUDED')
             await this.deliveryService.finishDeliveryFromIfood(event.orderId, event);
-          else if (event.code === 'CRF' || event.fullCode === 'CANCELLATION_REQUEST_FAILED')
+          else if (['CRF', 'CARF'].includes(event.code) || event.fullCode === 'CANCELLATION_REQUEST_FAILED')
             await this.deliveryService.handleIfoodCancellationRequestFailed(event.orderId, event);
           await this.ifoodEventService.completeProcessing(event.id);
+          if (this.ifoodImportService.isEligibleImportEvent?.(event) && !pendingImports?.has(event.orderId)) await this.ifoodEventService.markImportResolved?.(event.orderId,event.merchantId);
         } catch (error: any) {
+          await this.ifoodEventService.deferProcessing?.(event.id);
           this.logger.error(`Evento iFood pendente ${event.id}: ${error?.message || error}`);
         }
       }
+      await this.deliveryService.retryIfoodWorkflow?.();
     } catch (error: any) { this.logger.error(`Fila iFood: ${error?.message || error}`); }
     finally { this.running = false; }
   }

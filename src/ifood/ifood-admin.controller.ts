@@ -45,7 +45,7 @@ export class IfoodAdminController {
 
   private ensureDebugRoutesEnabled() {
     const enabled =
-      String(this.configService.get('IFOOD_DEBUG_ROUTES_ENABLED')) === 'true';
+      String(this.configService.get('NODE_ENV')).toLowerCase() !== 'production' && String(this.configService.get('IFOOD_DEBUG_ROUTES_ENABLED')) === 'true';
 
     if (!enabled) {
       throw new ForbiddenException(
@@ -174,6 +174,10 @@ export class IfoodAdminController {
 
       const deliveryDto =
         await this.ifoodOrdersService.buildCreateDeliveryDto(orderId);
+      deliveryDto.ifoodOrderId = orderId;
+      deliveryDto.ifoodMerchantId = order?.merchant?.id;
+      deliveryDto.ifoodDisplayId = order?.displayId || orderId;
+      deliveryDto.ifoodMerchantName = order?.merchant?.name;
 
       const createdDelivery = await this.deliveryService.createDelivery(
         deliveryDto,

@@ -282,8 +282,7 @@ export class UserService {
           ? String(data.menuFlowCompanyId || '').trim()
           : String(userToUpdate.menuFlowCompanyId || '').trim();
 
-      const changedUser = await this.userRepository.save({
-        ...userToUpdate,
+      const patch = {
         ...data,
         cityId,
         phone,
@@ -295,16 +294,18 @@ export class UserService {
         ifoodMerchants,
         ifoodClientId: '',
         ifoodClientSecret: '',
-        ifoodOrdersReleased:
-          data.ifoodOrdersReleased ?? userToUpdate.ifoodOrdersReleased ?? 0,
-        ifoodOrdersUsed:
-          data.ifoodOrdersUsed ?? userToUpdate.ifoodOrdersUsed ?? 0,
-        ifoodOrdersAvailable:
-          data.ifoodOrdersAvailable ?? userToUpdate.ifoodOrdersAvailable ?? 0,
         menuFlowEnabled,
         menuFlowCompanyId: menuFlowCompanyId || null,
         updatedAt: addHours(new Date(), -3),
-      });
+      };
+      const fields = Object.fromEntries(Object.entries(patch).filter(([key,value])=>value!==undefined && !['id','internalId','ifoodCreditConsumedOrderIds','ifoodCreditRefundedOrderIds'].includes(key)));
+      const condition:any = {id:userId};
+      for (const key of ['ifoodOrdersReleased','ifoodOrdersUsed','ifoodOrdersAvailable']) {
+        if (Object.prototype.hasOwnProperty.call(fields,key)) condition[key] = (userToUpdate as any)[key] ?? null;
+      }
+      const saved = await this.userRepository.updateOne(condition,{$set:fields} as any);
+      if (!saved.matchedCount) throw new BadRequestException('Cadastro ou saldo alterado durante a edição. Atualize e tente novamente.');
+      const changedUser = await this.findUserOrFail(userId);
 
       this.triggerIfoodInitialSync(changedUser, {
         useIfoodIntegrationChanged:
@@ -502,11 +503,8 @@ export class UserService {
     const passHash = await bcrypt.hash('123456', salt);
 
     try {
-      const changedUser = await this.userRepository.save({
-        ...existsUserWithThisUsername,
-        password: passHash,
-        updatedAt: addHours(new Date(), -3),
-      });
+      await this.userRepository.updateOne({id:userId},{$set:{password:passHash,updatedAt:addHours(new Date(),-3)}} as any);
+      const changedUser = await this.findUserOrFail(userId);
       return UserResult.fromEntity(changedUser);
     } catch (error) {
       throw error;
@@ -792,11 +790,8 @@ export class UserService {
     };
 
     try {
-      const changedUser = await this.userRepository.save({
-        ...existsUserWithThisUsername,
-        notification: data.notification,
-        updatedAt: addHours(new Date(), -3),
-      });
+      await this.userRepository.updateOne({id:existsUserWithThisUsername.id},{$set:{notification:data.notification,updatedAt:addHours(new Date(),-3)}} as any);
+      const changedUser = await this.findUserOrFail(existsUserWithThisUsername.id);
       await this.logRepository.save(newLog);
       return UserResult.fromEntity(changedUser);
     } catch (error) {
@@ -829,14 +824,8 @@ export class UserService {
       );
     }
 
-    const changedUser = await this.userRepository.save({
-      ...userToUnblock,
-      blocked: false,
-      blockedReason: null,
-      unblockedAt: addHours(new Date(), -3),
-      unblockedBy: requester.id,
-      updatedAt: addHours(new Date(), -3),
-    });
+    await this.userRepository.updateOne({id:userToUnblock.id},{$set:{blocked:false,blockedReason:null,unblockedAt:addHours(new Date(),-3),unblockedBy:requester.id,updatedAt:addHours(new Date(),-3)}} as any);
+    const changedUser = await this.findUserOrFail(userToUnblock.id);
 
     return UserResult.fromEntity(changedUser);
   }

@@ -137,6 +137,42 @@ export class DeliveryEntity {
   logisticsStatus?: string;
 
   @Column({ nullable: true })
+  ifoodLastEventAt?: Date;
+
+  @Column({ nullable: true })
+  ifoodWorkflowV2?: boolean;
+
+  @Column({ nullable: true })
+  ifoodWorkflowAction?: string;
+
+  @Column({ nullable: true })
+  ifoodWorkflowActionAt?: Date;
+
+  @Column({ nullable: true })
+  ifoodWorkflowActionState?: string;
+
+  @Column({ nullable: true })
+  ifoodWorkflowLeaseUntil?: Date;
+
+  @Column({ nullable: true })
+  ifoodWorkflowRetryAt?: Date;
+
+  @Column({ nullable: true })
+  ifoodCancellationRefundPending?: boolean;
+
+  @Column({ nullable: true })
+  ifoodCancellationRequestedAt?: Date;
+
+  @Column({ nullable: true })
+  ifoodTerminalRetryAt?: Date;
+
+  @Column({ nullable: true })
+  ifoodCancellationPending?: boolean;
+
+  @Column({ nullable: true })
+  ifoodFinalizationPending?: boolean;
+
+  @Column({ nullable: true })
   ifoodOrderId?: string;
 
   @Column({ nullable: true })

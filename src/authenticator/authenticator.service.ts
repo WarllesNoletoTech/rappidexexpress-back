@@ -48,7 +48,7 @@ export class AuthenticatorService {
     userExists.token = token;
 
     try {
-      await this.userRepository.save(userExists);
+      await this.userRepository.updateOne({id:userExists.id},{$set:{token}} as any);
     } catch (error) {
       throw new BadRequestException(
         'Erro com o banco de dados. Entre em contato com o suporte.',
@@ -75,6 +75,7 @@ export class AuthenticatorService {
 
     userExists.password = passHash;
 
-    return await this.userRepository.save(userExists);
+    await this.userRepository.updateOne({id:userExists.id},{$set:{password:passHash}} as any);
+    return await this.userRepository.findOneBy({id:userExists.id});
   }
 }

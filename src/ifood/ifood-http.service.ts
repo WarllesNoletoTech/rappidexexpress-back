@@ -7,6 +7,7 @@ type IfoodRequestOptions = {
   baseDelayMs?: number;
   timeoutMs?: number;
   retryOnStatuses?: number[];
+  refreshAccessToken?: () => Promise<string>;
 };
 
 type EndpointMetrics = {
@@ -41,6 +42,9 @@ export class IfoodHttpService {
     const retryOnStatuses = options?.retryOnStatuses ?? [429, 500, 502, 503, 504];
 
     let attempts = 0;
+    let refreshed = false;
+    let requestConfig = config;
+    const isMutation = /^(logistics_|order_request_cancellation|order_dispatch)/.test(endpoint) && String(config.method).toUpperCase() === 'POST';
     let had429 = false;
     let latestError: any;
 
@@ -51,7 +55,7 @@ export class IfoodHttpService {
 
         const response = await axios.request<T>({
           timeout: timeoutMs,
-          ...config,
+          ...requestConfig,
         });
 
         this.track(endpoint, Date.now() - startedAt, false, had429);
@@ -64,7 +68,14 @@ export class IfoodHttpService {
           had429 = true;
         }
 
-        const retryable =
+        if (status === 401 && !refreshed && options?.refreshAccessToken) {
+          refreshed = true;
+          const token = await options.refreshAccessToken();
+          requestConfig = { ...requestConfig, headers: { ...(requestConfig.headers || {}), Authorization: `Bearer ${token}` } };
+          attempts -= 1; // one independent authentication refresh
+          continue;
+        }
+        const retryable = isMutation ? status === 429 && retryOnStatuses.includes(status) :
           retryOnStatuses.includes(status) || (!status && attempts < maxAttempts);
         const canRetry = retryable && attempts < maxAttempts;
 
@@ -74,7 +85,10 @@ export class IfoodHttpService {
           throw error;
         }
 
-        const backoffMs = this.computeBackoffWithJitter(baseDelayMs, attempts);
+        const retryAfter = error?.response?.headers?.['retry-after'];
+        const seconds = Number(retryAfter);
+        const retryAfterMs = retryAfter && Number.isFinite(seconds) ? seconds * 1000 : 0;
+        const backoffMs = Math.max(this.computeBackoffWithJitter(baseDelayMs, attempts), Math.min(60000, retryAfterMs));
         await this.sleep(backoffMs);
       }
     }

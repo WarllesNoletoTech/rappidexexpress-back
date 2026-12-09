@@ -44,17 +44,18 @@ export class IfoodEventService implements OnModuleInit {
     return Array.isArray(events) ? events : [];
   }
 
-  async hasDeliveryDropCodeRequested(orderId: string) {
+  async hasDeliveryDropCodeRequested(orderId: string, merchantId?: string | null) {
     const events = await this.findByOrderId(orderId);
 
     return events.some(
-      (event) => event?.fullCode === 'DELIVERY_DROP_CODE_REQUESTED',
+      (event) => (!merchantId || event.merchantId === merchantId) && (event?.fullCode === 'DELIVERY_DROP_CODE_REQUESTED' || event?.code === 'DDCR'),
     );
   }
 
   async findRecentEligibleImportEvents(limit = 500) {
     const events = await this.ifoodEventRepository.find({
       where: {
+        importResolved: { $ne: true },
         $or: [
           { code: 'CFM' },
           { code: 'CONFIRMED' },
@@ -87,9 +88,17 @@ export class IfoodEventService implements OnModuleInit {
     }
   }
 
+  async markImportResolved(orderId: string, merchantId: string) {
+    await this.ifoodEventRepository.updateMany({orderId,merchantId},{$set:{importResolved:true}} as any);
+  }
+
   async pendingProcessing() {
-    return this.ifoodEventRepository.find({ where: { processingPending: true } as any,
+    return this.ifoodEventRepository.find({ where: { processingPending: true, $or: [{ processingRetryAt: null }, { processingRetryAt: { $lte: new Date() } }] } as any,
       order: { processedAt: 'ASC' }, take: 500 });
+  }
+
+  async deferProcessing(eventId: string) {
+    await this.ifoodEventRepository.updateOne({ eventId, processingPending: true }, { $set: { processingRetryAt: new Date(Date.now() + 60000) } } as any);
   }
 
   async completeProcessing(eventId: string) {

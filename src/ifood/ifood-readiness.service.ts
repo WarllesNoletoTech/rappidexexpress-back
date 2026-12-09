@@ -40,7 +40,7 @@ export class IfoodReadinessService {
     }
 
     const filteredEvents = [...knownEvents, ...storedEvents, ...polledEvents]
-      .filter((event) => event?.orderId === orderId)
+      .filter((event) => event?.orderId === orderId && (!knownMerchantId || event.merchantId === knownMerchantId))
       .reduce((acc: any[], event: any) => {
         const eventId = event?.id || event?.eventId;
 

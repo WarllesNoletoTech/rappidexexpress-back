@@ -121,6 +121,7 @@ export class IfoodPollingService {
                 },
                 params: pollingParams,
               },
+              { refreshAccessToken: () => this.ifoodAuthService.getAccessToken({ merchantId: currentContextEntry.authContext.merchantId, profileKey: currentContextEntry.authContext.profileKey, forceRefresh: true }) },
             );
 
             if (Array.isArray(response.data)) {
@@ -240,6 +241,7 @@ export class IfoodPollingService {
           },
           {
             maxAttempts: 4,
+            refreshAccessToken: () => this.ifoodAuthService.getAccessToken({ merchantId: ackGroup.authContext.merchantId, profileKey: ackGroup.authContext.profileKey, forceRefresh: true }),
           },
         );
       }

@@ -68,13 +68,14 @@ export class IfoodAuthService {
   async getAccessToken(options?: {
     merchantId?: string | null;
     profileKey?: string | null;
+    forceRefresh?: boolean;
   }): Promise<string> {
     const context = await this.resolveAuthContext(options);
 
     const cachedToken = this.cachedTokens[context.cacheKey];
 
     if (
-      cachedToken &&
+      !options?.forceRefresh && cachedToken &&
       Date.now() <
         cachedToken.expiresAt - IfoodAuthService.TOKEN_EXPIRATION_BUFFER_MS
     ) {

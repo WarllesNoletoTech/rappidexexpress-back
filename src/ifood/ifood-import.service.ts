@@ -26,12 +26,13 @@ export class IfoodImportService {
     private readonly ifoodEventService: IfoodEventService,
   ) {}
 
-  async importFromEvents(events: any[]) {
+  async importFromEvents(events: any[]): Promise<Set<string>> {
+    const pending = new Set<string>();
     if (!Array.isArray(events) || events.length === 0) {
       this.logger.log(
         'Importação automática: nenhum evento recebido do iFood.',
       );
-      return;
+      return pending;
     }
 
     const eligibleEvents = events.filter((event) =>
@@ -42,7 +43,7 @@ export class IfoodImportService {
       this.logger.log(
         'Importação automática: nenhum evento elegível encontrado. Códigos monitorados: CFM, CONFIRMED, DSP, DISPATCHED, RTP, READY_TO_PICKUP',
       );
-      return;
+      return pending;
     }
 
     const uniqueOrders = [
@@ -56,6 +57,7 @@ export class IfoodImportService {
     for (const eventReference of uniqueOrders) {
       const orderId = eventReference?.orderId;
       const merchantId = eventReference?.merchantId ?? null;
+      pending.add(orderId);
 
       if (this.importingOrderIds.has(orderId)) {
         this.logger.log(
@@ -68,9 +70,11 @@ export class IfoodImportService {
 
       try {
         const existingLink =
-          await this.ifoodOrderLinkService.findByIfoodOrderId(orderId);
+          await this.ifoodOrderLinkService.findByIfoodOrderId(orderId, merchantId);
 
         if (existingLink) {
+          const stored = await this.deliveryService.findLinkedIfoodDelivery(existingLink.deliveryId, orderId, existingLink.merchantId || merchantId);
+          if (!stored || stored.id !== existingLink.deliveryId || stored.establishment?.id !== existingLink.shopkeeperId) throw new Error('Vínculo iFood órfão ou divergente; conferência necessária.');
           const order = await this.ifoodOrdersService.getOrderDetails(
             orderId,
             existingLink.merchantId || merchantId,
@@ -85,11 +89,12 @@ export class IfoodImportService {
           this.logger.log(
             `iFood: pedido ignorado porque já existe vínculo | merchantId=${existingLink.merchantId || merchantId || 'n/a'} orderId=${orderId} displayId=${order?.displayId ?? existingLink.ifoodDisplayId ?? ''} localizador=${locatorResult.value || 'Não informado'} origemLocalizador=${locatorResult.source || 'não encontrado'}`,
           );
+          pending.delete(orderId);
           continue;
         }
 
         const orderEvents = events.filter(
-          (event) => event?.orderId === orderId,
+          (event) => event?.orderId === orderId && (!merchantId || event.merchantId === merchantId),
         );
 
         const readiness = await this.ifoodReadinessService.getOrderReadiness(
@@ -101,6 +106,7 @@ export class IfoodImportService {
           this.logger.warn(
             `iFood: pedido não importado | merchantId=${merchantId ?? 'n/a'} orderId=${orderId} code=${eventReference?.code ?? ''} fullCode=${eventReference?.fullCode ?? ''} motivo=${readiness?.reason}`,
           );
+          if (readiness?.eventSummary?.hasCancelledEvent || readiness?.eventSummary?.hasConcludedEvent || readiness?.summary?.isTerminalStatus || (readiness?.summary?.orderType && readiness.summary.orderType !== 'DELIVERY') || (readiness?.summary?.deliveredBy && readiness.summary.deliveredBy !== 'MERCHANT')) pending.delete(orderId);
           continue;
         }
 
@@ -109,6 +115,7 @@ export class IfoodImportService {
           merchantId,
         );
         const realMerchantId = String(order?.merchant?.id || '').trim();
+        if (!realMerchantId || (merchantId && realMerchantId !== merchantId)) throw new Error('Merchant do evento diverge dos detalhes oficiais.');
         const existingRealMerchantLink =
           await this.ifoodOrderLinkService.findByIfoodOrderId(
             orderId,
@@ -116,6 +123,8 @@ export class IfoodImportService {
           );
 
         if (existingRealMerchantLink) {
+          const stored = await this.deliveryService.findLinkedIfoodDelivery(existingRealMerchantLink.deliveryId, orderId, realMerchantId);
+          if (!stored || stored.establishment?.id !== existingRealMerchantLink.shopkeeperId) throw new Error('Vínculo iFood órfão ou divergente; conferência necessária.');
           const locatorResult =
             this.ifoodOrdersService.resolveOrderLocator(order);
           await this.deliveryService.updateIfoodOrderLocatorIfBetter(
@@ -128,6 +137,7 @@ export class IfoodImportService {
           this.logger.log(
             `iFood: pedido ignorado porque já existe vínculo após consulta de detalhes | merchantId=${realMerchantId || merchantId || 'n/a'} orderId=${orderId} deliveryId=${existingRealMerchantLink.deliveryId} displayId=${order?.displayId ?? existingRealMerchantLink.ifoodDisplayId ?? ''} localizador=${locatorResult.value || 'Não informado'} origemLocalizador=${locatorResult.source || 'não encontrado'}`,
           );
+          pending.delete(orderId);
           continue;
         }
 
@@ -158,7 +168,9 @@ export class IfoodImportService {
         deliveryDto.ifoodMerchantId = realMerchantId;
         deliveryDto.ifoodMerchantName = order?.merchant?.name ?? '';
 
+        if (deliveryDto.establishmentId !== targetShopkeeperId) throw new Error('Vínculo de empresa alterado durante a importação.');
         const savedDelivery = await this.deliveryService.findImportedIfoodDelivery(orderId, realMerchantId);
+        if (savedDelivery && savedDelivery.establishment?.id !== targetShopkeeperId) throw new Error('Pedido existente vinculado a outra empresa.');
         const createdDelivery = savedDelivery || await this.deliveryService.createDelivery(
           deliveryDto,
           {
@@ -187,10 +199,11 @@ export class IfoodImportService {
 
         // Reconcile terminal events received between readiness and link creation.
         const terminalEvents = await this.ifoodEventService.findByOrderId(orderId);
-        const canceled = terminalEvents.find(e => e.code === 'CAN' || e.fullCode === 'CANCELLED');
-        const concluded = terminalEvents.find(e => e.code === 'CON' || e.fullCode === 'CONCLUDED');
+        const canceled = terminalEvents.find(e => e.merchantId === realMerchantId && (e.code === 'CAN' || e.fullCode === 'CANCELLED'));
+        const concluded = terminalEvents.find(e => e.merchantId === realMerchantId && (e.code === 'CON' || e.fullCode === 'CONCLUDED'));
         if (canceled) await this.deliveryService.cancelDeliveryFromIfood(orderId, canceled);
         else if (concluded) await this.deliveryService.finishDeliveryFromIfood(orderId, concluded);
+        pending.delete(orderId);
         this.logger.log(
           `iFood: vínculo criado com sucesso | merchantId=${realMerchantId || merchantId || 'n/a'} orderId=${orderId} displayId=${order?.displayId ?? ''}`,
         );
@@ -203,6 +216,7 @@ export class IfoodImportService {
         this.importingOrderIds.delete(orderId);
       }
     }
+    return pending;
   }
   async retryPendingImportsForCompany(companyId: string, limit = 500) {
     const recentEvents =
@@ -253,7 +267,8 @@ export class IfoodImportService {
       `Reprocessamento pós-crédito: ${filteredEvents.length} evento(s) serão reavaliados para a empresa ${companyId}.`,
     );
 
-    await this.importFromEvents(filteredEvents);
+    const pending = await this.importFromEvents(filteredEvents);
+    for (const event of filteredEvents) if (!pending.has(event.orderId)) await this.ifoodEventService.markImportResolved(event.orderId,event.merchantId);
   }
 
   async retryPendingImportsForActiveMerchants(limit = 300) {
@@ -276,7 +291,8 @@ export class IfoodImportService {
     this.logger.log(
       `iFood: tentando importar pedido(s) recentes pendentes | total=${replayCandidates.length}`,
     );
-    await this.importFromEvents(replayCandidates);
+    const pending = await this.importFromEvents(replayCandidates);
+    for (const event of replayCandidates) if (!pending.has(event.orderId)) await this.ifoodEventService.markImportResolved(event.orderId,event.merchantId);
   }
 
   isEligibleImportEvent(event: any) {

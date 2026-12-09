@@ -12,6 +12,7 @@ import { UserEntity } from '../database/entities';
 import {
   PaymentType,
   StatusDelivery,
+  UserType,
 } from '../shared/constants/enums.constants';
 import { IfoodAuthService } from './ifood-auth.service';
 import { IfoodHttpService } from './ifood-http.service';
@@ -28,13 +29,18 @@ export class IfoodOrdersService {
     private readonly userRepository: MongoRepository<UserEntity>,
   ) {}
 
+  private requestWithAuth(merchantId: string | null | undefined, endpoint: string, config: any, options: any = {}) {
+    return this.ifoodHttpService.request(endpoint, config, { ...options,
+      refreshAccessToken: () => this.ifoodAuthService.getAccessToken({merchantId, forceRefresh: true}) });
+  }
+
   async getOrderDetails(orderId: string, merchantId?: string | null) {
     const accessToken = await this.ifoodAuthService.getAccessToken({
       merchantId,
     });
 
     try {
-      const response = await this.ifoodHttpService.request('order_details', {
+      const response = await this.requestWithAuth(merchantId, 'order_details', {
         method: 'GET',
         url: `https://merchant-api.ifood.com.br/logistics/v1.0/orders/${orderId}`,
         headers: {
@@ -71,7 +77,7 @@ export class IfoodOrdersService {
     });
 
     try {
-      const response = await this.ifoodHttpService.request('order_state', {
+      const response = await this.requestWithAuth(merchantId, 'order_state', {
         method: 'GET',
         url: `https://merchant-api.ifood.com.br/order/v1.0/orders/${encodeURIComponent(orderId)}`,
         headers: {
@@ -95,7 +101,7 @@ export class IfoodOrdersService {
     });
 
     try {
-      await this.ifoodHttpService.request('order_dispatch', {
+      await this.requestWithAuth(merchantId, 'order_dispatch', {
         method: 'POST',
         url: `https://merchant-api.ifood.com.br/order/v1.0/orders/${orderId}/dispatch`,
         data: {},
@@ -140,7 +146,7 @@ export class IfoodOrdersService {
     });
 
     try {
-      await this.ifoodHttpService.request('logistics_assign_driver', {
+      const response = await this.requestWithAuth(merchantId, 'logistics_assign_driver', {
         method: 'POST',
         url: `https://merchant-api.ifood.com.br/logistics/v1.0/orders/${orderId}/assignDriver`,
         data: {
@@ -158,7 +164,7 @@ export class IfoodOrdersService {
         `Entregador vinculado ao pedido no iFood. OrderId: ${orderId}`,
       );
 
-      return { success: true, orderId };
+      return { success: true, orderId, httpStatus: response.status };
     } catch (error: any) {
       const status = error?.response?.status;
       const data = error?.response?.data;
@@ -170,9 +176,7 @@ export class IfoodOrdersService {
         motoboyId: motoboy?.id,
       });
 
-      throw new InternalServerErrorException(
-        'Não foi possível vincular o entregador ao pedido no iFood.',
-      );
+      throw Object.assign(new InternalServerErrorException('Não foi possível vincular o entregador ao pedido no iFood.'), { ifoodHttpStatus: status });
     }
   }
 
@@ -225,12 +229,12 @@ export class IfoodOrdersService {
     });
     const normalizedCode = String(code || '').trim();
 
-    if (!normalizedCode) {
+    if (!/^\d+$/.test(normalizedCode)) {
       throw new BadRequestException('Informe o código de entrega do iFood.');
     }
 
     try {
-      const response = await this.ifoodHttpService.request(
+      const response = await this.requestWithAuth(merchantId, 
         'logistics_verify_delivery_code',
         {
           method: 'POST',
@@ -249,7 +253,7 @@ export class IfoodOrdersService {
         `Código de entrega verificado no iFood. OrderId: ${orderId}`,
       );
 
-      return response.data;
+      return { ...(response.data || {}), httpStatus: response.status };
     } catch (error: any) {
       const status = error?.response?.status;
       const data = error?.response?.data;
@@ -262,29 +266,12 @@ export class IfoodOrdersService {
       });
 
       if (
-        status === 400 &&
-        String(description).toLowerCase().includes('invalid')
+        [400, 422].includes(status) && /invalid|incorrect|does not match|incorret/i.test(String(description))
       ) {
         throw new BadRequestException('Código de entrega do iFood inválido.');
       }
 
-      if (this.isOrderInTerminalState(status, data)) {
-        this.logger.warn(
-          `Pedido ${orderId} já está em estado terminal no iFood; ignorando validação de código de entrega.`,
-        );
-
-        return {
-          success: true,
-          accepted: true,
-          orderId,
-          message:
-            'Pedido já finalizado/cancelado no iFood. Validação do código ignorada.',
-        };
-      }
-
-      throw new InternalServerErrorException(
-        'Não foi possível validar o código de entrega no iFood.',
-      );
+      throw Object.assign(new InternalServerErrorException('Não foi possível validar o código de entrega no iFood.'), { ifoodHttpStatus: status });
     }
   }
 
@@ -294,7 +281,7 @@ export class IfoodOrdersService {
     });
 
     try {
-      const response = await this.ifoodHttpService.request(
+      const response = await this.requestWithAuth(merchantId, 
         'order_cancellation_reasons',
         {
           method: 'GET',
@@ -374,7 +361,7 @@ export class IfoodOrdersService {
     });
 
     try {
-      await this.ifoodHttpService.request('order_request_cancellation', {
+      await this.requestWithAuth(merchantId, 'order_request_cancellation', {
         method: 'POST',
         url: `https://merchant-api.ifood.com.br/order/v1.0/orders/${orderId}/requestCancellation`,
         data: {
@@ -410,26 +397,11 @@ export class IfoodOrdersService {
         orderId,
       });
 
-      if (
-        status === 400 &&
-        (responseCode === 'OrderHasACancellationInProgress' ||
-          responseCode === 'OrderExceededCancellationDeadline' ||
-          String(responseMessage).toLowerCase().includes('already cancelled'))
-      ) {
-        return {
-          success: false,
-          accepted: false,
-          orderId,
-          message:
-            responseMessage ||
-            responseCode ||
-            'Cancelamento não aceito pelo iFood.',
-        };
+      if (status === 400 && (responseCode === 'OrderHasACancellationInProgress' || String(responseMessage).toLowerCase().includes('already cancelled'))) {
+        return {success:false,accepted:true,orderId,message:'Cancelamento em conciliação com o iFood.'};
       }
-
-      throw new InternalServerErrorException(
-        'Não foi possível solicitar o cancelamento do pedido ao iFood.',
-      );
+      if ([400,401,403,412,422,429].includes(status)) return {success:false,accepted:false,orderId,message:responseMessage || responseCode || 'Cancelamento não aceito pelo iFood.'};
+      throw Object.assign(new InternalServerErrorException('Não foi possível solicitar o cancelamento do pedido ao iFood.'),{ifoodHttpStatus:status});
     }
   }
 
@@ -779,13 +751,16 @@ export class IfoodOrdersService {
     const merchantMap = this.getMerchantShopkeeperMap();
 
     if (normalizedMerchantId && merchantMap[normalizedMerchantId]) {
-      return merchantMap[normalizedMerchantId];
+      const mapped = await this.userRepository.findOneBy({ id: merchantMap[normalizedMerchantId] });
+      if (mapped?.isActive && mapped.useIfoodIntegration && [UserType.SHOPKEEPER, UserType.SHOPKEEPERADMIN].includes(mapped.type)) return mapped.id;
+      return null;
     }
 
     if (normalizedMerchantId) {
       const mappedUser = await this.userRepository.findOne({
         where: {
           useIfoodIntegration: true,
+          type: { $in: [UserType.SHOPKEEPER, UserType.SHOPKEEPERADMIN] },
           $or: [
             { ifoodMerchantId: normalizedMerchantId },
             {
@@ -809,6 +784,7 @@ export class IfoodOrdersService {
       }
     }
 
+    if (String(this.configService.get('NODE_ENV')).toLowerCase() === 'production') return null;
     return this.configService.get<string>('IFOOD_TARGET_SHOPKEEPER_ID') ?? null;
   }
 
@@ -863,7 +839,7 @@ export class IfoodOrdersService {
     });
 
     try {
-      await this.ifoodHttpService.request(`logistics_${endpoint}`, {
+      const response = await this.requestWithAuth(merchantId, `logistics_${endpoint}`, {
         method: 'POST',
         url: `https://merchant-api.ifood.com.br/logistics/v1.0/orders/${orderId}/${endpoint}`,
         data: {},
@@ -877,7 +853,7 @@ export class IfoodOrdersService {
         `${actionLabel} enviada ao iFood com sucesso. OrderId: ${orderId}`,
       );
 
-      return { success: true, orderId };
+      return { success: true, orderId, httpStatus: response.status };
     } catch (error: any) {
       const status = error?.response?.status;
       const data = error?.response?.data;
@@ -888,9 +864,7 @@ export class IfoodOrdersService {
         orderId,
       });
 
-      throw new InternalServerErrorException(
-        `Não foi possível enviar ${actionLabel} ao iFood.`,
-      );
+      throw Object.assign(new InternalServerErrorException(`Não foi possível enviar ${actionLabel} ao iFood.`), { ifoodHttpStatus: status });
     }
   }
 

@@ -210,7 +210,7 @@ export class IfoodAutoPollingService implements OnModuleInit, OnModuleDestroy {
         ),
       );
       this.logger.log(
-        `ifood_polling merchants=${uniqueMerchants.length} events=${allEvents.length} eligible=${eligibleEvents.length} imported=${eligibleEvents.length} ignored=${Math.max(freshEvents.length - eligibleEvents.length, 0)} merchantIds=[${uniqueMerchants.join(',')}]`,
+        `ifood_polling merchants=${uniqueMerchants.length} events=${allEvents.length} eligible=${eligibleEvents.length} queuedForImport=${eligibleEvents.length} ignored=${Math.max(freshEvents.length - eligibleEvents.length, 0)} merchantIds=[${uniqueMerchants.join(',')}]`,
       );
 
       this.logObservabilitySnapshot();

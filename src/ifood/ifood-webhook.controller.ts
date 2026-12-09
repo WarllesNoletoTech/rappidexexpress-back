@@ -13,7 +13,7 @@ export class IfoodWebhookController {
   ) {}
 
   @Post('webhook')
-  @HttpCode(202)
+  @HttpCode(200)
   async receiveWebhook(
     @Body() body: any,
     @Req() request: RawBodyRequest<Request>,

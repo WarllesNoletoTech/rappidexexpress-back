@@ -9,6 +9,8 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { addHours } from 'date-fns';
 import { v4 as uuid } from 'uuid';
+import { createHash } from 'crypto';
+import { ObjectId } from 'mongodb';
 import { MongoRepository } from 'typeorm';
 import {
   IfoodCreditHistoryEntity,
@@ -187,97 +189,59 @@ export class IfoodCreditsService implements OnModuleInit {
     return this.buildSummary(updated.value);
   }
 
-  async consumeCreditForOrder(companyId: string, orderId: string) {
-    const updated = await this.userRepository.findOneAndUpdate(
-      {
-        id: companyId,
-        ifoodOrdersAvailable: { $gte: 1 },
-      },
-      {
-        $inc: {
-          ifoodOrdersAvailable: -1,
-          ifoodOrdersUsed: 1,
-        },
-        $set: { updatedAt: addHours(new Date(), -3) },
-      },
-      { returnDocument: 'after' },
-    );
-
-    if (!updated.value) {
-      throw new ForbiddenException(
-        'Sem créditos disponíveis para criar novos pedidos.',
-      );
+  // The marker and balance change are atomic in the same company document.
+  // Legacy history is checked before applying any new operation.
+  private async ensureOrderCreditHistory(company: UserEntity, orderId: string, operationType: 'CONSUME' | 'REFUND', reason?: string) {
+    const companyId = company.id;
+    if (await this.creditHistoryRepository.findOne({ where: { companyId, orderId, operationType } })) return;
+    const id = createHash('sha256').update(JSON.stringify([companyId, orderId, operationType])).digest('hex');
+    try {
+      await this.creditHistoryRepository.updateOne({ _id: new ObjectId(id.slice(0, 24)) } as any,
+        { $setOnInsert: { id, companyId, orderId, operationType, amount: 1,
+          releasedAfterOperation: company.ifoodOrdersReleased || 0,
+          usedAfterOperation: company.ifoodOrdersUsed || 0,
+          availableAfterOperation: company.ifoodOrdersAvailable || 0,
+          reason, createdAt: addHours(new Date(), -3) } } as any, { upsert: true });
+    } catch (error: any) {
+      if (error?.code !== 11000 || !await this.creditHistoryRepository.findOne({ where: { companyId, orderId, operationType } })) throw error;
     }
+  }
 
-    await this.registerHistory({
-      companyId,
-      operationType: 'CONSUME',
-      amount: 1,
-      releasedAfterOperation: updated.value.ifoodOrdersReleased || 0,
-      usedAfterOperation: updated.value.ifoodOrdersUsed || 0,
-      availableAfterOperation: updated.value.ifoodOrdersAvailable || 0,
-      orderId,
-    });
-
-    return updated.value;
+  async consumeCreditForOrder(companyId: string, orderId: string) {
+    if (!orderId) throw new BadRequestException('Identificador do pedido obrigatório.');
+    const company = await this.findCompanyOrFail(companyId);
+    const legacyRefund = await this.creditHistoryRepository.findOne({where:{companyId, orderId, operationType:'REFUND'}});
+    if (legacyRefund || company.ifoodCreditRefundedOrderIds?.includes(orderId)) throw new BadRequestException('Crédito deste pedido já estornado.');
+    const legacyConsume = await this.creditHistoryRepository.findOne({where:{companyId, orderId, operationType:'CONSUME'}});
+    if (legacyConsume) return company;
+    const updated = await this.userRepository.findOneAndUpdate({ id: companyId,
+      ifoodOrdersAvailable: { $gte: 1 }, ifoodCreditConsumedOrderIds: { $ne: orderId }, ifoodCreditRefundedOrderIds: { $ne: orderId } } as any,
+      { $inc: { ifoodOrdersAvailable: -1, ifoodOrdersUsed: 1 }, $addToSet: { ifoodCreditConsumedOrderIds: orderId },
+        $set: { updatedAt: addHours(new Date(), -3) } } as any, { returnDocument: 'after' });
+    const result = updated.value || await this.findCompanyOrFail(companyId);
+    if (result.ifoodCreditRefundedOrderIds?.includes(orderId)) throw new BadRequestException('Crédito deste pedido já estornado.');
+    if (!result.ifoodCreditConsumedOrderIds?.includes(orderId)) throw new ForbiddenException('Sem créditos disponíveis para criar novos pedidos.');
+    await this.ensureOrderCreditHistory(result, orderId, 'CONSUME');
+    return result;
   }
 
   async refundCreditForOrder(companyId: string, orderId: string, reason?: string) {
-    const alreadyRefunded = await this.creditHistoryRepository.findOne({
-      where: {
-        companyId,
-        orderId,
-        operationType: 'REFUND',
-      },
-    });
-
-    if (alreadyRefunded) {
-      return this.userRepository.findOneBy({ id: companyId });
-    }
-
-    const consumedForOrder = await this.creditHistoryRepository.findOne({
-      where: {
-        companyId,
-        orderId,
-        operationType: 'CONSUME',
-      },
-    });
-
-    if (!consumedForOrder) {
-      return this.userRepository.findOneBy({ id: companyId });
-    }
-
-    const updated = await this.userRepository.findOneAndUpdate(
-      {
-        id: companyId,
-        ifoodOrdersUsed: { $gte: 1 },
-      },
-      {
-        $inc: {
-          ifoodOrdersAvailable: 1,
-          ifoodOrdersUsed: -1,
-        },
-        $set: { updatedAt: addHours(new Date(), -3) },
-      },
-      { returnDocument: 'after' },
-    );
-
-    if (!updated.value) {
-      throw new BadRequestException('Não foi possível estornar o crédito.');
-    }
-
-    await this.registerHistory({
-      companyId,
-      operationType: 'REFUND',
-      amount: 1,
-      releasedAfterOperation: updated.value.ifoodOrdersReleased || 0,
-      usedAfterOperation: updated.value.ifoodOrdersUsed || 0,
-      availableAfterOperation: updated.value.ifoodOrdersAvailable || 0,
-      orderId,
-      reason,
-    });
-
-    return updated.value;
+    if (!orderId) throw new BadRequestException('Identificador do pedido obrigatório.');
+    const company = await this.findCompanyOrFail(companyId);
+    const legacyRefund = await this.creditHistoryRepository.findOne({where:{companyId, orderId, operationType:'REFUND'}});
+    if (legacyRefund) return company;
+    const legacyConsume = await this.creditHistoryRepository.findOne({where:{companyId, orderId, operationType:'CONSUME'}});
+    if (!legacyConsume && !company.ifoodCreditConsumedOrderIds?.includes(orderId)) return company;
+    // Repair the consume audit if the process crashed after changing the balance.
+    if (!legacyConsume) await this.ensureOrderCreditHistory(company, orderId, 'CONSUME');
+    const updated = await this.userRepository.findOneAndUpdate({ id: companyId,
+      ifoodOrdersUsed: { $gte: 1 }, ifoodCreditRefundedOrderIds: { $ne: orderId } } as any,
+      { $inc: { ifoodOrdersAvailable: 1, ifoodOrdersUsed: -1 }, $addToSet: { ifoodCreditRefundedOrderIds: orderId },
+        $set: { updatedAt: addHours(new Date(), -3) } } as any, { returnDocument: 'after' });
+    const result = updated.value || await this.findCompanyOrFail(companyId);
+    if (!result.ifoodCreditRefundedOrderIds?.includes(orderId)) throw new BadRequestException('Não foi possível estornar o crédito.');
+    await this.ensureOrderCreditHistory(result, orderId, 'REFUND', reason);
+    return result;
   }
 
   buildSummary(company: UserEntity) {

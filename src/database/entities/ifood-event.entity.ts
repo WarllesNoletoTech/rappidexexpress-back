@@ -38,6 +38,12 @@ export class IfoodEventEntity {
   @Column({ nullable: true })
   processingPending?: boolean;
 
+  @Column({ nullable: true })
+  processingRetryAt?: Date;
+
+  @Column({ nullable: true })
+  importResolved?: boolean;
+
   @Column({ default: false })
   acknowledged: boolean;
 }
