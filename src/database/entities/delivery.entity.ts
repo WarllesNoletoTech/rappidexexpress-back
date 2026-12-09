@@ -178,6 +178,23 @@ export class DeliveryEntity {
   @Column({ nullable: true })
   ifoodFinalizationPending?: boolean;
 
+  // Operational release is not financial finalization. Only confirmed code
+  // verification may set this marker; terminal reconciliation owns FINISHED.
+  @Column({ nullable: true })
+  ifoodOperationallyReleased?: boolean;
+
+  @Column({ nullable: true })
+  ifoodCodeVerifiedAt?: Date;
+
+  @Column({ nullable: true })
+  ifoodCodeVerificationState?: string;
+
+  @Column({ nullable: true })
+  ifoodWorkflowLastHttpStatus?: number;
+
+  @Column({ nullable: true })
+  ifoodWorkflowLastOutcome?: string;
+
   @Column({ nullable: true })
   ifoodOrderId?: string;
 

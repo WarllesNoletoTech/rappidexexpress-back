@@ -10,6 +10,7 @@ export interface AuditDelivery {
   ifoodDriverHandoffReview?:boolean;
   ifoodStatus?:string; ifoodWorkflowAction?:string; ifoodWorkflowActionState?:string;
   ifoodCancellationPending?:boolean; ifoodFinalizationPending?:boolean; ifoodCancellationRefundPending?:boolean;
+  ifoodOperationallyReleased?:boolean; ifoodCodeVerifiedAt?:Date; ifoodCodeVerificationState?:string; ifoodWorkflowLastHttpStatus?:number; ifoodWorkflowLastOutcome?:string;
   feeResolutionStatus?:string; establishmentDeliveryCharge?:number; motoboyDeliveryFee?:number;
   motoboy?:{id?:string}; manualFinishedAt?:Date; createdAt?:Date;
 }
@@ -30,7 +31,10 @@ export function auditDelivery(row:AuditDelivery, credits:AuditCredit[], links:Au
   if (row.ifoodDriverHandoffReview) issues.push('Troca local de entregador registrada — identidade no iFood requer conferência');
   if (row.ifoodWorkflowAction) issues.push(`Ação externa pendente: ${row.ifoodWorkflowActionState||'sem confirmação'}`);
   if (row.ifoodCancellationPending) issues.push('Cancelamento pendente');
-  if (row.ifoodFinalizationPending) issues.push('Finalização pendente');
+  if (row.ifoodFinalizationPending) issues.push(row.ifoodOperationallyReleased ? 'Código validado — motoboy liberado; confirmação financeira pendente' : 'Finalização pendente' + (row.ifoodCodeVerificationState ? ` (${row.ifoodCodeVerificationState})` : ''));
+  if (row.ifoodOperationallyReleased && !row.ifoodFinalizationPending && ![StatusDelivery.FINISHED,StatusDelivery.CANCELED].includes(row.status as StatusDelivery)) issues.push('Motoboy liberado — conclusão local exige revisão administrativa');
+  if (row.ifoodFinalizationPending && row.ifoodCodeVerifiedAt && Date.now()-new Date(row.ifoodCodeVerifiedAt).getTime()>300000) issues.push('Confirmação final pendente há mais de 5 minutos');
+  if (row.ifoodWorkflowAction && row.ifoodWorkflowLastOutcome) issues.push(`Última resposta: ${row.ifoodWorkflowLastOutcome}${row.ifoodWorkflowLastHttpStatus ? ` (HTTP ${row.ifoodWorkflowLastHttpStatus})` : ''}`);
   if (row.ifoodCancellationRefundPending) issues.push('Estorno pendente');
   const external=String(row.ifoodStatus||'').toUpperCase();
   const canceled=row.status===StatusDelivery.CANCELED;

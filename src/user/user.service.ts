@@ -640,6 +640,7 @@ export class UserService {
 
     const activeMatch: Record<string, any> = {
       isActive: true,
+      ifoodOperationallyReleased: { $ne: true },
       'motoboy.id': { $in: motoboyIds },
       status: {
         $nin: [StatusDelivery.FINISHED, StatusDelivery.CANCELED],
@@ -710,6 +711,7 @@ export class UserService {
       motoboys.map(async (motoboy) => {
         const countWhere: Record<string, any> = {
           isActive: true,
+          ifoodOperationallyReleased: { $ne: true },
           'motoboy.id': motoboy.id,
           status: {
             $nin: [StatusDelivery.FINISHED, StatusDelivery.CANCELED],
