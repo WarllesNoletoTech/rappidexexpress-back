@@ -8,6 +8,7 @@ import {
   InternalServerErrorException,
   Logger,
   OnModuleInit,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import {
@@ -43,6 +44,7 @@ import { IfoodCreditsService } from '../ifood/ifood-credits.service';
 import { IfoodEventService } from '../ifood/ifood-event.service';
 import { sendNotificationsFor } from 'src/shared/utils/notification.functions';
 import { OrdersGateway } from '../gateway/orders.gateway';
+import { MenuFlowStatusSyncService } from '../menuflow-integration/menuflow-status-sync.service';
 
 type DashboardDateRange = {
   createdIn: string;
@@ -98,7 +100,28 @@ export class DeliveryService implements OnModuleInit {
     private readonly ifoodCreditsService: IfoodCreditsService,
     @Inject(forwardRef(() => IfoodEventService))
     private readonly ifoodEventService: IfoodEventService,
+    @Optional() private readonly menuFlowStatusSync?: MenuFlowStatusSyncService,
   ) {}
+
+  private queueMenuFlowStatus(delivery: DeliveryEntity) {
+    if (delivery.source === 'MENU_FLOW' && delivery.menuFlowSyncPending) {
+      this.menuFlowStatusSync?.queueDelivery(delivery.id);
+    }
+  }
+
+  // Keep integrated orders consistent with Menu Flow's monotonic delivery workflow.
+  private validateMenuFlowStatusChange(delivery: DeliveryEntity, next?: StatusDelivery) {
+    if (delivery.source !== 'MENU_FLOW' || !next || next === delivery.status) return;
+    if ([StatusDelivery.FINISHED, StatusDelivery.CANCELED].includes(delivery.status)) {
+      throw new ConflictException('Entrega Menu Flow encerrada não pode ser reaberta.');
+    }
+    const steps = [StatusDelivery.AWAITING_RELEASE, StatusDelivery.PENDING, StatusDelivery.ONCOURSE,
+      StatusDelivery.ARRIVED_AT_STORE, StatusDelivery.COLLECTED, StatusDelivery.ARRIVED_AT_DESTINATION,
+      StatusDelivery.AWAITING_CODE, StatusDelivery.FINISHED];
+    if (next !== StatusDelivery.CANCELED && steps.indexOf(next) < steps.indexOf(delivery.status)) {
+      throw new ConflictException('Não é possível retroceder uma etapa de entrega Menu Flow.');
+    }
+  }
 
   private isAdminOrSuperAdmin(user: UserEntity | UserRequest) {
     // Permissões especiais não transformam um lojista em administrador.
@@ -838,6 +861,8 @@ export class DeliveryService implements OnModuleInit {
     reason: string,
     ifoodOrderId?: string,
   ) {
+    // Menu Flow imports never consume iFood credits, so they must not refund them.
+    if (delivery?.source === 'MENU_FLOW') return;
     const establishmentId = delivery?.establishment?.id;
     if (!establishmentId) {
       return;
@@ -1350,6 +1375,8 @@ export class DeliveryService implements OnModuleInit {
       userFinded,
       deliveryFinded.establishment?.cityId ?? userFinded.cityId,
     );
+
+    this.validateMenuFlowStatusChange(deliveryFinded, deliveryData.status);
 
     if (deliveryFinded.ifoodOrderId && (!deliveryFinded.isActive || [StatusDelivery.CANCELED, StatusDelivery.FINISHED].includes(deliveryFinded.status))) {
       throw new BadRequestException('Entrega encerrada não pode ser alterada.');
@@ -2090,6 +2117,7 @@ export class DeliveryService implements OnModuleInit {
       throw new BadRequestException('Você não é o dono dessa entrega.');
     }
 
+    this.validateMenuFlowStatusChange(deliveryFinded, StatusDelivery.CANCELED);
     this.ensureShopkeeperCanCancelDelivery(userFinded, deliveryFinded);
 
     const ifoodLink = await this.ifoodOrderLinkService.findByDeliveryId(
@@ -2146,6 +2174,7 @@ export class DeliveryService implements OnModuleInit {
         );
       }
 
+      if (deliveryFinded.source === 'MENU_FLOW') this.menuFlowStatusSync?.queueDelivery(deliveryFinded.id);
       await this.refundCreditForCanceledDelivery(
         deliveryFinded,
         'Crédito estornado por exclusão da entrega.',
@@ -2535,6 +2564,7 @@ export class DeliveryService implements OnModuleInit {
       updated = await this.deliveryRepository.save(releasePayload);
     }
 
+    this.queueMenuFlowStatus(updated);
     if (delivery.motoboy?.id !== updated.motoboy?.id) this.logger.warn(`ATRIBUICAO_LIBERACAO deliveryId=${delivery.id} actor=${userFinded.id} role=${userFinded.type} after=${updated.motoboy?.id || '-'}`);
     const ifoodLink = await this.ifoodOrderLinkService.findByDeliveryId(
       delivery.id,
@@ -2659,7 +2689,7 @@ export class DeliveryService implements OnModuleInit {
 
     if (
       currentDelivery.source === 'MENU_FLOW' &&
-      currentDelivery.status !== persistable.status
+      (currentDelivery.status !== persistable.status || currentDelivery.motoboy?.id !== persistable.motoboy?.id)
     ) {
       persistable.menuFlowSyncPending = true;
       persistable.menuFlowSyncError = '';
@@ -2690,9 +2720,9 @@ export class DeliveryService implements OnModuleInit {
       throw new BadRequestException('Entrega não encontrada.');
     }
 
-    return await this.deliveryRepository.findOneByOrFail({
-      id: deliveryId,
-    });
+    const updated = await this.deliveryRepository.findOneByOrFail({ id: deliveryId });
+    this.queueMenuFlowStatus(updated);
+    return updated;
   }
 
   private buildPersistableDelivery(data: Record<string, any>) {
@@ -2955,6 +2985,7 @@ export class DeliveryService implements OnModuleInit {
       id: deliveryFinded.id,
     });
 
+    this.queueMenuFlowStatus(deliveryUpdated);
     return deliveryUpdated;
   }
 

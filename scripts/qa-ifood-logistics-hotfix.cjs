@@ -8,7 +8,7 @@ const ts = require('typescript');
 const root = path.resolve(__dirname,'../src');
 const decorator = () => () => {};
 class HttpError extends Error {}
-const common = {Injectable:decorator,Inject:decorator,forwardRef:x=>x,Logger:class{log(){} warn(){} error(){}},BadRequestException:HttpError,ConflictException:HttpError,ForbiddenException:HttpError,InternalServerErrorException:HttpError,UnauthorizedException:HttpError};
+const common = {Injectable:decorator,Inject:decorator,Optional:decorator,forwardRef:x=>x,Logger:class{log(){} warn(){} error(){}},BadRequestException:HttpError,ConflictException:HttpError,ForbiddenException:HttpError,InternalServerErrorException:HttpError,UnauthorizedException:HttpError};
 const load = (file, deps={}) => {
   const source=fs.readFileSync(file,'utf8');
   const result=ts.transpileModule(source,{reportDiagnostics:true,compilerOptions:{target:ts.ScriptTarget.ES2021,module:ts.ModuleKind.CommonJS,experimentalDecorators:true,emitDecoratorMetadata:false}});

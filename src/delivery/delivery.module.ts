@@ -10,6 +10,7 @@ import {
 } from '../database/entities';
 import { OrdersGateway } from '../gateway/orders.gateway';
 import { IfoodModule } from '../ifood/ifood.module';
+import { MenuFlowStatusSyncService } from '../menuflow-integration/menuflow-status-sync.service';
 import { RegionsModule } from '../regions/regions.module';
 
 @Module({
@@ -24,7 +25,7 @@ import { RegionsModule } from '../regions/regions.module';
     RegionsModule,
   ],
   controllers: [DeliveryController],
-  providers: [DeliveryService, OrdersGateway],
-  exports: [DeliveryService, OrdersGateway],
+  providers: [DeliveryService, OrdersGateway, MenuFlowStatusSyncService],
+  exports: [DeliveryService, OrdersGateway, MenuFlowStatusSyncService],
 })
 export class DeliveryModule {}

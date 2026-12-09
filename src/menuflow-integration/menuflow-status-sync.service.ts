@@ -35,7 +35,7 @@ export class MenuFlowStatusSyncService
   }
 
   queueDelivery(deliveryId: string) {
-    void this.enqueueSync(() => this.markPendingAndSync(deliveryId)).catch(
+    void this.enqueueSync(() => this.syncDelivery(deliveryId)).catch(
       (error) => {
         this.logger.warn(
           `Rappidex -> Menu Flow falhou deliveryId=${deliveryId}: ${error instanceof Error ? error.message : String(error)}`,
@@ -48,19 +48,6 @@ export class MenuFlowStatusSyncService
     const queued = this.syncQueue.then(operation);
     this.syncQueue = queued.catch(() => undefined);
     return queued;
-  }
-
-  private async markPendingAndSync(deliveryId: string) {
-    await this.deliveries.updateOne(
-      { id: deliveryId } as any,
-      {
-        $set: {
-          menuFlowSyncPending: true,
-          menuFlowSyncError: '',
-        },
-      } as any,
-    );
-    await this.syncDelivery(deliveryId);
   }
 
   private async syncDelivery(deliveryId: string) {
@@ -78,7 +65,10 @@ export class MenuFlowStatusSyncService
 
     // Rappidex persists local wall-clock timestamps shifted by -3h; Menu Flow expects UTC.
     const updatedAt = delivery.updatedAt ? new Date(new Date(delivery.updatedAt).getTime() + 3 * 60 * 60 * 1000) : new Date();
-    const eventId = `${delivery.id}:${delivery.status}:${new Date(updatedAt).getTime()}`;
+    const eventId = `${delivery.id}:${delivery.status}:${new Date(updatedAt).getTime()}:${delivery.motoboy?.id || "unassigned"}`;
+
+    // Acknowledge only the exact snapshot that was sent. A newer write stays queued.
+    const snapshot = { id: delivery.id, source: 'MENU_FLOW', status: delivery.status, updatedAt: delivery.updatedAt, 'motoboy.id': delivery.motoboy?.id ?? null };
 
     try {
       await this.request('/integrations/rappidex/status', {
@@ -89,13 +79,13 @@ export class MenuFlowStatusSyncService
           status: delivery.status,
           eventId,
           updatedAt: new Date(updatedAt).toISOString(),
-          motoboyName: delivery.motoboy?.name || undefined,
-          motoboyPhone: delivery.motoboy?.phone || undefined,
+          motoboyName: delivery.motoboy?.name || '',
+          motoboyPhone: delivery.motoboy?.phone || '',
         }),
       });
 
       await this.deliveries.updateOne(
-        { id: delivery.id } as any,
+        snapshot as any,
         {
           $set: {
             menuFlowSyncPending: false,
@@ -111,7 +101,7 @@ export class MenuFlowStatusSyncService
       );
     } catch (error) {
       await this.deliveries.updateOne(
-        { id: delivery.id } as any,
+        snapshot as any,
         {
           $set: {
             menuFlowSyncPending: true,
@@ -163,7 +153,8 @@ export class MenuFlowStatusSyncService
   private async request(path: string, init: RequestInit) {
     const base = String(this.config.get<string>('MENUFLOW_API_URL') || '')
       .trim()
-      .replace(/\/+$/, '');
+      .replace(/\/+$/, '')
+      .replace(/\/api$/i, '');
     const secret = String(
       this.config.get<string>('MENUFLOW_INTEGRATION_SECRET') || '',
     ).trim();
@@ -178,6 +169,7 @@ export class MenuFlowStatusSyncService
     try {
       const response = await fetch(`${base}${path}`, {
         ...init,
+        redirect: 'error',
         signal: controller.signal,
         headers: {
           'content-type': 'application/json',

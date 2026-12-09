@@ -208,7 +208,6 @@ export class MenuFlowIntegrationService {
     if (!company || !company.isActive || company.blocked || !company.menuFlowEnabled || company.menuFlowCompanyId !== delivery.menuFlowCompanyId) throw new ConflictException('Vínculo Menu Flow inativo ou inválido.');
     try {
       const updated = await this.deliveryService.releaseDelivery(delivery.id, { id: company.id, phone: company.phone || '', user: company.user, type: company.type, permission: company.permission, cityId: company.cityId });
-      this.statusSync.queueDelivery(delivery.id);
       return { found: true, released: true, delivery: updated };
     } catch (error) {
       const current = await this.findMenuFlowDelivery(identifier);
