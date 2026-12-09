@@ -139,6 +139,9 @@ export class DeliveryResult {
   ifoodWorkflowActionState?: string;
 
   @Expose()
+  ifoodDriverHandoffReview?: boolean;
+
+  @Expose()
   externalStatus?: string;
 
   @Expose()
@@ -289,6 +292,7 @@ export class DeliveryResult {
         ifoodFinalizationPending: delivery.ifoodFinalizationPending && ![StatusDelivery.FINISHED,StatusDelivery.CANCELED].includes(delivery.status),
         ifoodWorkflowAction: delivery.ifoodWorkflowAction,
         ifoodWorkflowActionState: delivery.ifoodWorkflowActionState,
+        ifoodDriverHandoffReview: delivery.ifoodDriverHandoffReview,
         externalStatus: (delivery as any).externalStatus,
         logisticsStatus: (delivery as any).logisticsStatus,
         finishedAt: delivery.finishedAt,

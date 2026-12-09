@@ -1687,8 +1687,14 @@ export class DeliveryService implements OnModuleInit {
       return DeliveryResult.fromEntity(await this.deliveryRepository.findOneByOrFail({id:deliveryId}));
     }
     if (deliveryFinded.ifoodOrderId && deliveryFinded.ifoodCancellationPending && (deliveryData.status || deliveryData.motoboyId !== undefined)) throw new BadRequestException('Cancelamento iFood aguardando confirmação.');
-    if (deliveryFinded.ifoodWorkflowV2 && deliveryFinded.motoboy?.id && deliveryFinded.status !== StatusDelivery.AWAITING_RELEASE &&
-        deliveryData.motoboyId !== undefined && normalizedMotoboyId !== deliveryFinded.motoboy.id) throw new BadRequestException('Troca de entregador iFood após atribuição exige conferência da integração.');
+    if (deliveryFinded.ifoodOrderId && !deliveryFinded.menuFlowOrderId && deliveryFinded.motoboy?.id &&
+        deliveryFinded.status !== StatusDelivery.AWAITING_RELEASE && deliveryData.motoboyId !== undefined && normalizedMotoboyId !== deliveryFinded.motoboy.id) {
+      if (!isAdminUser) throw new ForbiddenException('Somente administradores podem trocar o entregador.');
+      if (!normalizedMotoboyId) throw new BadRequestException('Selecione o novo entregador.');
+      if (Object.keys(deliveryData).some(key => key !== 'motoboyId' && (deliveryData as any)[key] !== undefined))
+        throw new BadRequestException('Salve a troca de entregador separadamente das demais alterações.');
+      return this.transferIfoodDriverLocally(deliveryFinded, normalizedMotoboyId, userFinded);
+    }
     if (deliveryFinded.ifoodOrderId && deliveryData.establishmentId && deliveryData.establishmentId !== deliveryFinded.establishment?.id) throw new BadRequestException('Não é permitido transferir pedido iFood para outra empresa.');
     if (isAdminUser || isShopkeeperUser) {
       changedDelivery = { ...deliveryFinded, ...deliveryData };
@@ -2007,6 +2013,49 @@ export class DeliveryService implements OnModuleInit {
 
     if (deliveryUpdated.ifoodWorkflowV2) void this.retryIfoodWorkflow();
     return DeliveryResult.fromEntity(deliveryUpdated);
+  }
+
+  // Logistics does not document a reassign endpoint: assignDriver can return 409
+  // for a second assignment. Keep order-level synchronization and the original
+  // external evidence intact; never represent a local handoff as an external one.
+  private async transferIfoodDriverLocally(delivery: DeliveryEntity, driverId: string, actor: UserEntity) {
+    if (!this.isAdminOrSuperAdmin(actor)) throw new ForbiddenException('Somente administradores podem trocar o entregador.');
+    const cityId = delivery.establishment?.cityId;
+    if (!cityId) throw new BadRequestException('Cidade da entrega não identificada.');
+    this.ensureCityAccess(actor, cityId);
+    if (!delivery.isActive || !delivery.ifoodOrderId || !delivery.ifoodMerchantId || !delivery.motoboy?.id || delivery.menuFlowOrderId || delivery.source === 'MENU_FLOW')
+      throw new BadRequestException('Entrega iFood sem vínculo ativo.');
+    if (![StatusDelivery.ONCOURSE, StatusDelivery.ARRIVED_AT_STORE, StatusDelivery.PENDING].includes(delivery.status) || delivery.collectedAt || delivery.arrivedAtDestinationAt || delivery.ifoodDispatchSynced || this.ifoodProgressRank(delivery.ifoodStatus) >= 4 || ['DSP','DISPATCHED'].includes(String(delivery.ifoodStatus || '').toUpperCase()))
+      throw new BadRequestException('Após a coleta, a troca exige conferência da Central e transferência física do pedido.');
+    if (this.ifoodTerminalCode(delivery.ifoodStatus) || delivery.ifoodCancellationPending || delivery.ifoodFinalizationPending)
+      throw new BadRequestException('Entrega encerrada ou com cancelamento/finalização pendente.');
+    if (!delivery.ifoodWorkflowV2 && !delivery.ifoodAssignDriverSynced)
+      throw new BadRequestException('Pedido antigo sem confirmação de atribuição. Confira a integração antes da troca.');
+    if (delivery.ifoodWorkflowV2 && !delivery.ifoodAssignDriverSynced && delivery.ifoodWorkflowAction !== 'assignDriver' && (delivery.ifoodWorkflowAction || delivery.ifoodGoingToOriginSynced || delivery.ifoodArrivedAtOriginSynced || this.ifoodProgressRank(delivery.ifoodStatus) > 0))
+      throw new BadRequestException('Atribuição iFood inconsistente. A Central deve conferir a sincronização antes da troca.');
+    const driver = await this.findOneUserById(driverId);
+    if (driver.type !== UserType.MOTOBOY || driver.isActive !== true || driver.blocked || driver.blockedBySystem || String(driver.cityId) !== String(cityId))
+      throw new BadRequestException('Selecione um motoboy ativo, desbloqueado e da mesma cidade da entrega.');
+    const now = new Date();
+    // Never transfer while a workflow POST may be in flight. A stale lease is
+    // recoverable; existing ACCEPTED/UNCERTAIN actions are preserved verbatim.
+    const review = Boolean(delivery.ifoodDriverHandoffReview || delivery.ifoodAssignDriverSynced || delivery.ifoodWorkflowAction || this.ifoodProgressRank(delivery.ifoodStatus) > 0);
+    const updatedAt = new Date(Math.max(addHours(now, -3).getTime(), new Date(delivery.updatedAt || 0).getTime() + 1));
+    const result = await this.deliveryRepository.updateOne({id:delivery.id,isActive:true,status:delivery.status,
+      'motoboy.id':delivery.motoboy.id,updatedAt:delivery.updatedAt,ifoodOrderId:delivery.ifoodOrderId,ifoodMerchantId:delivery.ifoodMerchantId,
+      ifoodStatus:delivery.ifoodStatus ?? null,ifoodAssignDriverSynced:delivery.ifoodAssignDriverSynced ?? null,
+      ifoodWorkflowAction:delivery.ifoodWorkflowAction ?? null,ifoodWorkflowActionState:delivery.ifoodWorkflowActionState ?? null,
+      ifoodCancellationPending:{$ne:true},ifoodFinalizationPending:{$ne:true},ifoodDispatchSynced:{$ne:true},collectedAt:null,arrivedAtDestinationAt:null,
+      $or:[{ifoodWorkflowLeaseUntil:null},{ifoodWorkflowLeaseUntil:{$lte:now}}]} as any,
+      {$set:{motoboy:this.withoutCreditMarkers(driver),updatedAt,ifoodDriverHandoffReview:review},
+        $push:{ifoodDriverHandoffs:{fromDriverId:delivery.motoboy.id,toDriverId:driver.id,actorId:actor.id,at:now,externalReview:review}}} as any);
+    if (!result.matchedCount) throw new ConflictException('Entrega alterada ou sincronização em curso. Atualize o painel e tente novamente.');
+    this.logger.warn(`TROCA_LOCAL_IFOOD deliveryId=${delivery.id} actor=${actor.id} before=${delivery.motoboy.id} after=${driver.id} externalReview=${review}`);
+    const updated = await this.deliveryRepository.findOneByOrFail({id:delivery.id});
+    try { this.ordersGateway.emitDeliveryUpdated(DeliveryResult.fromEntity(updated),cityId); }
+    catch (error:any) { this.logger.warn(`Aviso de troca iFood ${delivery.id}: ${error?.message || error}`); }
+    if (updated.ifoodWorkflowV2) void this.retryIfoodWorkflow();
+    return DeliveryResult.fromEntity(updated);
   }
 
   private normalizeMotoboyId(motoboyId?: string | null) {
@@ -2940,6 +2989,7 @@ export class DeliveryService implements OnModuleInit {
         ...(requireUnassigned ? this.getUnassignedDeliveryCondition() : {}),
         status: currentDelivery.status,
         isActive: currentDelivery.isActive,
+        ...(currentDelivery.ifoodOrderId ? {'motoboy.id':currentDelivery.motoboy?.id ?? null} : {}),
         ...(finishingIfood ? {ifoodStatus:{$in:['CON','CONCLUDED']},ifoodCancellationPending:{$ne:true}} : currentDelivery.ifoodOrderId ? {ifoodCancellationPending:currentDelivery.ifoodCancellationPending ?? null} : {}),
         updatedAt: currentDelivery.updatedAt,
       } as any,

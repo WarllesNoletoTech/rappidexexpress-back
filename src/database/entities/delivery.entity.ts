@@ -143,6 +143,12 @@ export class DeliveryEntity {
   ifoodWorkflowV2?: boolean;
 
   @Column({ nullable: true })
+  ifoodDriverHandoffReview?: boolean;
+
+  @Column({ nullable: true })
+  ifoodDriverHandoffs?: Array<{fromDriverId:string;toDriverId:string;actorId:string;at:Date;externalReview:boolean}>;
+
+  @Column({ nullable: true })
   ifoodWorkflowAction?: string;
 
   @Column({ nullable: true })

@@ -7,6 +7,7 @@ export function auditCreditBalance(company: {ifoodOrdersReleased?:number; ifoodO
 }
 export interface AuditDelivery {
   id:string; ifoodOrderId?:string; ifoodMerchantId?:string; ifoodDisplayId?:string; status:string;
+  ifoodDriverHandoffReview?:boolean;
   ifoodStatus?:string; ifoodWorkflowAction?:string; ifoodWorkflowActionState?:string;
   ifoodCancellationPending?:boolean; ifoodFinalizationPending?:boolean; ifoodCancellationRefundPending?:boolean;
   feeResolutionStatus?:string; establishmentDeliveryCharge?:number; motoboyDeliveryFee?:number;
@@ -26,6 +27,7 @@ export function auditDelivery(row:AuditDelivery, credits:AuditCredit[], links:Au
   const matching=links.filter(l=>l.ifoodOrderId===orderId&&l.merchantId===row.ifoodMerchantId);
   if (!matching.some(l=>l.deliveryId===row.id)) issues.push('Vínculo ausente ou divergente');
   if (matching.length>1) issues.push('Vínculos duplicados');
+  if (row.ifoodDriverHandoffReview) issues.push('Troca local de entregador registrada — identidade no iFood requer conferência');
   if (row.ifoodWorkflowAction) issues.push(`Ação externa pendente: ${row.ifoodWorkflowActionState||'sem confirmação'}`);
   if (row.ifoodCancellationPending) issues.push('Cancelamento pendente');
   if (row.ifoodFinalizationPending) issues.push('Finalização pendente');
