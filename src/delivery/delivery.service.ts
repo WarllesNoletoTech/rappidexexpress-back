@@ -2205,8 +2205,16 @@ export class DeliveryService implements OnModuleInit {
     if (delivery.ifoodWorkflowV2 && !delivery.ifoodAssignDriverSynced && delivery.ifoodWorkflowAction !== 'assignDriver' && (delivery.ifoodWorkflowAction || delivery.ifoodGoingToOriginSynced || delivery.ifoodArrivedAtOriginSynced || this.ifoodProgressRank(delivery.ifoodStatus) > 0))
       throw new BadRequestException('Atribuição iFood inconsistente. Verifique as confirmações na aba Conciliação iFood antes de trocar.');
     const driver = await this.findOneUserById(driverId);
-    if (driver.type !== UserType.MOTOBOY || driver.isActive !== true || driver.blocked || driver.blockedBySystem || String(driver.cityId) !== String(cityId))
-      throw new BadRequestException('Selecione um motoboy ativo, desbloqueado e da mesma cidade da entrega.');
+    // blockedBySystem records the origin of an earlier block. unblockUser clears
+    // blocked, not that historical flag; authentication also uses blocked.
+    if (driver.type !== UserType.MOTOBOY)
+      throw new BadRequestException('O usuário selecionado não é motoboy.');
+    if (String(driver.cityId || '').trim() !== String(cityId).trim())
+      throw new BadRequestException('O motoboy selecionado não pertence à mesma cidade da entrega.');
+    if (driver.isActive !== true)
+      throw new BadRequestException('O motoboy selecionado está inativo ou sem situação ativa no cadastro.');
+    if (driver.blocked)
+      throw new BadRequestException('O motoboy selecionado está bloqueado. Desbloqueie o cadastro antes de transferir.');
     const now = new Date();
     // Never transfer while a workflow POST may be in flight. A stale lease is
     // recoverable; existing ACCEPTED/UNCERTAIN actions are preserved verbatim.

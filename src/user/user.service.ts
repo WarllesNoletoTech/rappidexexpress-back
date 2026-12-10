@@ -622,7 +622,18 @@ export class UserService {
         }
       }
 
-      return await this.changeNameForMotoboy(motoboysWithDeliveriesCount);
+      const summaries = await this.changeNameForMotoboy(motoboysWithDeliveriesCount);
+      // Keep the full city list for existing screens. The iFood reassignment
+      // selector can mark only actually unavailable candidates, not old blocks.
+      const byId = new Map(scopedMotoboys.map((driver) => [driver.id, driver]));
+      return summaries.map((summary) => {
+        const driver = byId.get(summary.id);
+        return {
+          ...summary,
+          cityId: String(driver?.cityId || '').trim(),
+          assignmentIssue: driver?.isActive !== true ? 'Cadastro inativo' : driver.blocked ? 'Bloqueado' : '',
+        };
+      });
     } catch (error) {
       throw error;
     }

@@ -4,7 +4,8 @@ const deco=()=>()=>{};class HttpError extends Error{};const common={Injectable:d
 const base=path.resolve(__dirname,'../src');const old=Module._load;
 Module._load=function(id,parent,isMain){
  if(id==='@nestjs/common')return common;if(id==='@nestjs/typeorm')return {InjectRepository:deco};if(id==='date-fns')return {addHours:(d,h)=>new Date(+d+h*3600000)};
- if(id==='typeorm'||id==='mongodb'||id==='bcryptjs'||id==='uuid')return {};
+ if(id==='mongodb')return {ObjectId:class {static isValid(v){return /^[a-f0-9]{24}$/i.test(v)} constructor(v){this.value=v} toString(){return this.value}}};
+ if(id==='typeorm'||id==='bcryptjs'||id==='uuid')return {};
  if(id.endsWith('/database/entities'))return {UserEntity:class{},DeliveryEntity:class{}};
  if(id.endsWith('/delivery/delivery.service'))return {DeliveryService:class{}};
  if(id.endsWith('/delivery/dto'))return {DeliveryResult:{fromEntity:x=>x}};
@@ -31,3 +32,18 @@ test('Menu Flow maps: valid URL, coordinates, missing GPS and unsafe URL',()=>{a
 function linkFixture(){const admin={id:'admin',type:U.ADMIN,cityId:'city'}, company={...store,ifoodMerchantId:'KEEP',ifoodOrdersAvailable:12};const other={...store,id:'other',menuFlowCompanyId:'c'.repeat(24)};const rows=[admin,company,other];const repo={findOneBy:async f=>rows.find(x=>Object.entries(f).every(([k,v])=>x[k]===v)),updateOne:async(f,u)=>{const x=rows.find(x=>x.id===f.id);Object.assign(x,u.$set);for(const k of Object.keys(u.$unset||{}))delete x[k];return {matchedCount:1}}};return {admin,company,svc:new UserService(repo,{}, {}, {}, {})};}
 test('saving Menu Flow link preserves iFood fields; disable and unlink',async()=>{const f=linkFixture();await f.svc.updateMenuFlowIntegration('store',{menuFlowEnabled:true,menuFlowCompanyId:'d'.repeat(24)},f.admin);assert.equal(f.company.menuFlowCompanyId,'d'.repeat(24));assert.equal(f.company.ifoodMerchantId,'KEEP');assert.equal(f.company.ifoodOrdersAvailable,12);await f.svc.updateMenuFlowIntegration('store',{menuFlowEnabled:false,menuFlowCompanyId:''},f.admin);assert.equal(f.company.menuFlowCompanyId,undefined);assert.equal(f.company.menuFlowEnabled,false)});
 test('reject duplicate link, invalid ID and cross-city changes',async()=>{const f=linkFixture();await assert.rejects(f.svc.updateMenuFlowIntegration('store',{menuFlowEnabled:true,menuFlowCompanyId:'c'.repeat(24)},f.admin),/já está vinculado/);await assert.rejects(f.svc.updateMenuFlowIntegration('store',{menuFlowEnabled:true,menuFlowCompanyId:'abc'},f.admin),/ID válido/);f.admin.cityId='other-city';await assert.rejects(f.svc.updateMenuFlowIntegration('store',{menuFlowEnabled:false},f.admin),/outra cidade/)});
+
+test('2.4.1: selector marks current blocks, not historical ones, and keeps other city users out',async()=>{
+ const admin={id:'admin',type:U.ADMIN,cityId:'city'};
+ const base={type:U.MOTOBOY,cityId:'city',isActive:true};
+ const rows=[{...base,id:'unblocked',name:'A',blocked:false,blockedBySystem:true},{...base,id:'blocked',name:'B',blocked:true,blockedBySystem:true},{...base,id:'inactive',name:'C',isActive:false},{...base,id:'other',name:'D',cityId:'other'}];
+ const svc=new UserService({findOneBy:async()=>admin,find:async()=>rows},{aggregate:()=>({toArray:async()=>[]}),find:async()=>[]},{},{},{});
+ const result=await svc.findMotoboys(admin);
+ assert.deepEqual(result.map(x=>[x.id,x.assignmentIssue,x.cityId]),[['unblocked','','city'],['blocked','Bloqueado','city'],['inactive','Cadastro inativo','city']]);
+});
+test('2.4.1: admin unblock keeps historical marker and selector immediately accepts rider',async()=>{
+ const admin={id:'admin',type:U.ADMIN,cityId:'city'};
+ const rider={id:'rider',name:'R',type:U.MOTOBOY,cityId:'city',isActive:true,blocked:true,blockedBySystem:true};
+ const svc=new UserService({findOneBy:async q=>q.id==='admin'?admin:rider,find:async()=>[rider],updateOne:async(q,u)=>{Object.assign(rider,u.$set);return {matchedCount:1}}},{aggregate:()=>({toArray:async()=>[]}),find:async()=>[]},{},{},{});
+ await svc.unblockUser('rider',admin);assert.equal(rider.blocked,false);assert.equal(rider.blockedBySystem,true);assert.equal((await svc.findMotoboys(admin))[0].assignmentIssue,'');
+});
