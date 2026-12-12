@@ -2343,6 +2343,15 @@ export class DeliveryService implements OnModuleInit {
       onCoursedAt = addHours(new Date(), -3);
     }
 
+    // Logistics uses the iFood order as the credit key. A store may use both
+    // Gestor and Menu Flow, even when its default is to skip preparation.
+    if (options?.creditOrderId && options.creditOrderId === ifoodOrderId && ifoodMerchantId &&
+        deliveryStatus === StatusDelivery.PENDING && !motoboy && establishment.useIfoodIntegration &&
+        establishment.menuFlowEnabled && establishment.menuFlowCompanyId &&
+        await this.menuFlowStatusSync?.acceptedInMenuFlow(establishment.menuFlowCompanyId, ifoodMerchantId, ifoodOrderId)) {
+      deliveryStatus = StatusDelivery.AWAITING_RELEASE;
+    }
+
     const regionCity = await this.findCityEntityById(establishment.cityId);
     // A integração externa não deve deixar de receber pedidos por cadastro legado da cidade.
     const pricingSnapshot = regionCity
@@ -2882,6 +2891,53 @@ export class DeliveryService implements OnModuleInit {
       { status: StatusDelivery.ARRIVED_AT_STORE },
       user,
     );
+  }
+
+  async syncMenuFlowIfood(company: UserEntity, data: {
+    merchantId: string; orderId: string; deliveryId?: string; action: 'STATUS' | 'READY';
+  }) {
+    const { merchantId, orderId } = data;
+    if (await this.ifoodOrdersService.resolveTargetShopkeeperId(merchantId) !== company.id) {
+      return { found: false, linked: false };
+    }
+    const link = await this.ifoodOrderLinkService.findByIfoodOrderId(orderId, merchantId);
+    if (!link || link.shopkeeperId !== company.id || (data.deliveryId && data.deliveryId !== link.deliveryId)) {
+      return { found: false, linked: true };
+    }
+    const key = {
+      id: link.deliveryId, ifoodOrderId: orderId, ifoodMerchantId: merchantId,
+      'establishment.id': company.id, source: { $ne: 'MENU_FLOW' }, menuFlowOrderId: null,
+    };
+    const read = () => this.deliveryRepository.findOne({ where: key as any });
+    let delivery = await read();
+    if (!delivery) return { found: false, linked: true };
+
+    if (data.action === 'READY' && delivery.status === StatusDelivery.AWAITING_RELEASE &&
+        delivery.isActive && !this.isDeliveryAssigned(delivery) && !delivery.ifoodCancellationPending &&
+        !delivery.ifoodFinalizationPending && !this.ifoodTerminalCode(delivery.ifoodStatus) &&
+        !this.ifoodProgressRank(delivery.ifoodStatus) &&
+        !['DSP', 'DISPATCHED'].includes(String(delivery.ifoodStatus || '').toUpperCase())) {
+      const events = this.verifiedIfoodEvents(await this.ifoodEventService.findByOrderId(orderId), merchantId);
+      const closedOrAssigned = events.some(event => [event.code, event.fullCode].some(code =>
+        this.ifoodTerminalCode(code) || this.ifoodProgressRank(code) || ['DISPATCHED', 'DSP'].includes(code)));
+      if (!closedOrAssigned) {
+        const now = addHours(new Date(), -3);
+        // Same-order retries, a concurrent claim or cancellation cannot re-open or reassign the delivery.
+        const result = await this.deliveryRepository.updateOne({
+          ...key, ...this.getUnassignedDeliveryCondition(), isActive: true, status: StatusDelivery.AWAITING_RELEASE,
+          ifoodStatus: delivery.ifoodStatus ?? null, ifoodCancellationPending: { $ne: true },
+          ifoodFinalizationPending: { $ne: true }, updatedAt: delivery.updatedAt ?? null,
+        } as any, { $set: { status: StatusDelivery.PENDING, releasedAt: now, updatedAt: now,
+          releasedBy: 'MENU_FLOW_PDV' } } as any);
+        delivery = await read();
+        if (!delivery) return { found: false, linked: true };
+        if (result.matchedCount) {
+          this.logger.log(`Liberação iFood pelo Menu Flow deliveryId=${delivery.id}`);
+          this.ordersGateway.emitDeliveryUpdated(DeliveryResult.fromEntity(delivery), delivery.establishment?.cityId);
+        }
+      }
+    }
+    return { found: true, orderId, merchantId, deliveryId: delivery.id, status: delivery.status };
   }
 
   async releaseDelivery(

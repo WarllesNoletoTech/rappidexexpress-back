@@ -49,7 +49,7 @@ describe('IfoodOrdersService', () => {
     expect(request).toHaveBeenCalledWith('order_state', expect.objectContaining({
       method: 'GET',
       url: 'https://merchant-api.ifood.com.br/order/v1.0/orders/order-123',
-    }));
+    }), expect.objectContaining({ refreshAccessToken: expect.any(Function) }));
   });
 
   it('creates iFood delivery as PENDENTE when company skips preparation time', async () => {
@@ -57,6 +57,7 @@ describe('IfoodOrdersService', () => {
       findOne: jest
         .fn()
         .mockResolvedValueOnce({ id: 'shopkeeper-1' })
+        .mockResolvedValueOnce(null) // No second establishment owns this merchant.
         .mockResolvedValueOnce({
           id: 'shopkeeper-1',
           isActive: true,
@@ -77,6 +78,7 @@ describe('IfoodOrdersService', () => {
       findOne: jest
         .fn()
         .mockResolvedValueOnce({ id: 'shopkeeper-1' })
+        .mockResolvedValueOnce(null) // No second establishment owns this merchant.
         .mockResolvedValueOnce({
           id: 'shopkeeper-1',
           isActive: true,

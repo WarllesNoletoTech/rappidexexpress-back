@@ -150,7 +150,20 @@ export class MenuFlowStatusSyncService
     }
   }
 
-  private async request(path: string, init: RequestInit) {
+  async acceptedInMenuFlow(restaurantId: string, merchantId: string, orderId: string) {
+    try {
+      const text = await this.request('/integrations/rappidex/ifood/origin', {
+        method: 'POST', body: JSON.stringify({ restaurantId, merchantId, orderId }),
+      }, 2500);
+      return JSON.parse(text)?.accepted === true;
+    } catch {
+      // A store using the iFood Gestor must retain its configured defaults.
+      this.logger.warn('Origem do pedido iFood indisponível. Mantida a configuração da loja.');
+      return false;
+    }
+  }
+
+  private async request(path: string, init: RequestInit, timeoutMs = 10_000) {
     const base = String(this.config.get<string>('MENUFLOW_API_URL') || '')
       .trim()
       .replace(/\/+$/, '')
@@ -165,7 +178,7 @@ export class MenuFlowStatusSyncService
     }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 10_000);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetch(`${base}${path}`, {
         ...init,
@@ -189,6 +202,7 @@ export class MenuFlowStatusSyncService
           `Menu Flow respondeu ${response.status}: ${detail?.message || detail?.error || text || 'erro sem corpo'}`,
         );
       }
+      return text;
     } finally {
       clearTimeout(timeout);
     }

@@ -5,6 +5,8 @@ import {
   IsDateString,
   IsIn,
   IsInt,
+  IsMongoId,
+  IsUUID,
   IsObject,
   IsOptional,
   IsString,
@@ -116,4 +118,22 @@ export class MenuFlowDeliveryDto {
   @IsOptional()
   @IsDateString()
   createdAt?: string;
+}
+
+export class MenuFlowIfoodDto {
+  @IsMongoId()
+  restaurantId: string;
+
+  @IsUUID()
+  merchantId: string;
+
+  @IsUUID()
+  orderId: string;
+
+  @IsOptional()
+  @IsUUID()
+  deliveryId?: string;
+
+  @IsIn(['STATUS', 'READY'])
+  action: 'STATUS' | 'READY';
 }

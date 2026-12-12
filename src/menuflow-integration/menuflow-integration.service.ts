@@ -10,7 +10,7 @@ import {
   StatusDelivery,
   UserType,
 } from '../shared/constants/enums.constants';
-import { MenuFlowDeliveryDto } from './menuflow-integration.dto';
+import { MenuFlowDeliveryDto, MenuFlowIfoodDto } from './menuflow-integration.dto';
 import { MenuFlowStatusSyncService } from './menuflow-status-sync.service';
 
 @Injectable()
@@ -26,6 +26,17 @@ export class MenuFlowIntegrationService {
     private readonly deliveryService: DeliveryService,
     private readonly statusSync: MenuFlowStatusSyncService,
   ) {}
+
+  // Only reconcile an existing Logistics delivery. Never create a Menu Flow
+  // delivery, change its source or consume another credit for the same order.
+  async syncIfood(data: MenuFlowIfoodDto) {
+    const company = await this.users.findOneBy({ menuFlowCompanyId: data.restaurantId });
+    if (!company?.menuFlowEnabled || !company.useIfoodIntegration || !company.isActive || company.blocked ||
+        ![UserType.SHOPKEEPER, UserType.SHOPKEEPERADMIN].includes(company.type)) {
+      return { found: false, linked: false };
+    }
+    return this.deliveryService.syncMenuFlowIfood(company, data);
+  }
 
   async createDelivery(data: MenuFlowDeliveryDto) {
     const existing = await this.deliveries.findOneBy({
