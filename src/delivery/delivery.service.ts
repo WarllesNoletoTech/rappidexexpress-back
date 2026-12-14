@@ -48,6 +48,7 @@ import { sendNotificationsFor } from 'src/shared/utils/notification.functions';
 import { OrdersGateway } from '../gateway/orders.gateway';
 import { MenuFlowStatusSyncService } from '../menuflow-integration/menuflow-status-sync.service';
 import { MenuFlowRouteService,routingKey } from '../menuflow-integration/menuflow-route.service';
+import { canonicalCompanyId,sameCompanyId } from '../menuflow-integration/company-id';
 
 type DashboardDateRange = {
   createdIn: string;
@@ -2386,9 +2387,9 @@ export class DeliveryService implements OnModuleInit {
       throw new ConflictException('Pedido iFood sem integração logística ativa ou de homologação.');
     }
     if(ifoodOrderId&&ifoodMerchantId&&this.menuFlowRoutes){
-      const claim=await this.menuFlowRoutes.claim(routingKey('IFOOD',ifoodOrderId,ifoodMerchantId),'RAPPIDEX',establishment.menuFlowCompanyId||'', 'IFOOD_INTEGRATION');
+      const claim=await this.menuFlowRoutes.claim(routingKey('IFOOD',ifoodOrderId,ifoodMerchantId),'RAPPIDEX',canonicalCompanyId(establishment.menuFlowCompanyId)??establishment.menuFlowCompanyId??'', 'IFOOD_INTEGRATION');
       if(claim.owner!=='RAPPIDEX')throw new ConflictException('Pedido reservado à logística própria Menu Flow.');
-      if(claim.restaurantId&&establishment.menuFlowCompanyId&&claim.restaurantId!==establishment.menuFlowCompanyId)
+      if(claim.restaurantId&&establishment.menuFlowCompanyId&&!sameCompanyId(claim.restaurantId,establishment.menuFlowCompanyId))
         throw new ConflictException('Reserva iFood vinculada a outro estabelecimento.');
     }
     let ifoodMenuFlowAccepted = false;
@@ -2397,7 +2398,7 @@ export class DeliveryService implements OnModuleInit {
     if (options?.creditOrderId && options.creditOrderId === ifoodOrderId && ifoodMerchantId &&
         [StatusDelivery.PENDING,StatusDelivery.AWAITING_RELEASE].includes(deliveryStatus) && !motoboy && establishment.useIfoodIntegration &&
         establishment.menuFlowEnabled && establishment.menuFlowCompanyId &&
-        await this.menuFlowStatusSync?.acceptedInMenuFlow(establishment.menuFlowCompanyId, ifoodMerchantId, ifoodOrderId)) {
+        await this.menuFlowStatusSync?.acceptedInMenuFlow(canonicalCompanyId(establishment.menuFlowCompanyId)??establishment.menuFlowCompanyId, ifoodMerchantId, ifoodOrderId)) {
       ifoodMenuFlowAccepted = true;
       deliveryStatus = StatusDelivery.AWAITING_RELEASE;
     }
@@ -3191,9 +3192,9 @@ export class DeliveryService implements OnModuleInit {
         (data.deliveryId && candidate.id !== data.deliveryId) || candidate.ifoodOrderId !== orderId ||
         candidate.ifoodMerchantId !== merchantId || candidate.menuFlowOrderId || candidate.source === 'MENU_FLOW') return {found:false,linked:false};
     const company = await this.userRepository.findOneBy({id:companyId});
-    const historical = candidate.establishment?.menuFlowCompanyId === data.restaurantId;
-    if (!company || (company.menuFlowCompanyId && company.menuFlowCompanyId !== data.restaurantId) ||
-        (!historical && company.menuFlowCompanyId !== data.restaurantId)) return {found:false,linked:false};
+    const historical = sameCompanyId(candidate.establishment?.menuFlowCompanyId,data.restaurantId);
+    if (!company || (company.menuFlowCompanyId && !sameCompanyId(company.menuFlowCompanyId,data.restaurantId)) ||
+        (!historical && !sameCompanyId(company.menuFlowCompanyId,data.restaurantId))) return {found:false,linked:false};
     if (candidate.ifoodLogisticsDetached && !candidate.isActive) return {found:true,orderId,merchantId,deliveryId:candidate.id,status:'DESVINCULADO'};
     const reason = await this.detachedIfoodReason(candidate,company) ||
       (data.action === 'ISOLATE_TEST' && await proveTest() ? 'PEDIDO_HOMOLOGACAO' : null);

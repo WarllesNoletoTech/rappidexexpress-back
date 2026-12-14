@@ -29,6 +29,7 @@ import { UserRequest } from '../shared/interfaces';
 import { addHours } from 'date-fns';
 import { UpdateMenuFlowIntegrationDto } from './dto/menu-flow-integration.dto';
 import { IfoodImportService } from '../ifood/ifood-import.service';
+import { canonicalCompanyId,companyIdQuery } from '../menuflow-integration/company-id';
 
 type MotoboyDeliverySummary = {
   name: string;
@@ -50,6 +51,20 @@ export class UserService {
     private readonly cityRepository: MongoRepository<CityEntity>,
     private readonly ifoodImportService: IfoodImportService,
   ) {}
+
+  private async validatedMenuFlowCompanyId(value:unknown,enabled:boolean,type:UserType,exclude?:string){
+    const text=String(value??'').trim();
+    if(!text&&!enabled)return '';
+    const normalized=canonicalCompanyId(text);
+    if(!normalized)throw new BadRequestException('Informe o ID válido do estabelecimento no Menu Flow.');
+    if(![UserType.SHOPKEEPER,UserType.SHOPKEEPERADMIN].includes(type))
+      throw new BadRequestException('A integração Menu Flow pertence a um estabelecimento.');
+    const duplicate=await this.userRepository.findOne({where:{
+      menuFlowCompanyId:companyIdQuery(normalized),...(exclude?{id:{$ne:exclude}}:{})
+    } as any});
+    if(duplicate)throw new BadRequestException('Este ID Menu Flow já está vinculado a outra empresa.');
+    return normalized;
+  }
 
   async createUser(
     data: CreateUserDto,
@@ -84,7 +99,7 @@ export class UserService {
       ? (data.ifoodMerchantId?.trim() ?? ifoodMerchants[0]?.merchantId ?? '')
       : '';
     const menuFlowEnabled = Boolean(data.menuFlowEnabled);
-    const menuFlowCompanyId = String(data.menuFlowCompanyId || '').trim();
+    const menuFlowCompanyId = await this.validatedMenuFlowCompanyId(data.menuFlowCompanyId,menuFlowEnabled,data.type);
 
     try {
       const newUser = await this.userRepository.save({
@@ -203,13 +218,8 @@ export class UserService {
     const company = await this.findUserOrFail(userId);
     this.ensureCityAccess(requester, company.cityId);
     if (![UserType.SHOPKEEPER, UserType.SHOPKEEPERADMIN].includes(company.type)) throw new BadRequestException('Selecione um estabelecimento.');
-    const id = String(data.menuFlowCompanyId ?? company.menuFlowCompanyId ?? '').trim();
-    if ((data.menuFlowEnabled || id) && !/^[a-fA-F0-9]{24}$/.test(id)) throw new BadRequestException('Informe o ID válido do estabelecimento no Menu Flow.');
-    const normalized = id.toLowerCase();
-    if (normalized) {
-      const existing = await this.userRepository.findOneBy({ menuFlowCompanyId: normalized } as any);
-      if (existing && existing.id !== company.id) throw new BadRequestException('Este ID Menu Flow já está vinculado a outra empresa.');
-    }
+    const normalized=await this.validatedMenuFlowCompanyId(data.menuFlowCompanyId??company.menuFlowCompanyId,
+      data.menuFlowEnabled,company.type,company.id);
     try {
       const result = await this.userRepository.updateOne({ id: company.id } as any, {
         $set: { menuFlowEnabled: data.menuFlowEnabled, updatedAt: addHours(new Date(), -3), ...(normalized ? { menuFlowCompanyId: normalized } : {}) },
@@ -277,10 +287,10 @@ export class UserService {
 
       const menuFlowEnabled =
         data.menuFlowEnabled ?? userToUpdate.menuFlowEnabled ?? false;
-      const menuFlowCompanyId =
-        data.menuFlowCompanyId !== undefined
-          ? String(data.menuFlowCompanyId || '').trim()
-          : String(userToUpdate.menuFlowCompanyId || '').trim();
+      const menuFlowCompanyId = data.menuFlowCompanyId!==undefined||data.menuFlowEnabled!==undefined
+        ? await this.validatedMenuFlowCompanyId(data.menuFlowCompanyId??userToUpdate.menuFlowCompanyId,
+          menuFlowEnabled,data.type??userToUpdate.type,userToUpdate.id)
+        : userToUpdate.menuFlowCompanyId;
 
       const patch = {
         ...data,

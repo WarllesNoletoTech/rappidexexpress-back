@@ -36,6 +36,45 @@ describe('authoritative Menu Flow binding and routing',()=>{
     users.find.mockResolvedValue([company,company]);
     expect((await service.bindings([{restaurantId}])).stores[0].menuFlow).toBe('UNKNOWN');
   });
+  it('one unavailable lookup does not hide a confirmed independent integration',async()=>{
+    const {service,users,company,delivery}=setup();
+    users.find.mockResolvedValue([company]);
+    delivery.ifoodMerchantRouting.mockRejectedValueOnce(new Error('offline'));
+    const result=await service.bindings([{restaurantId,merchantId}]);
+    expect(result.stores[0]).toMatchObject({restaurantId,menuFlow:'ENABLED',ifood:'UNKNOWN'});
+    users.find.mockRejectedValueOnce(new Error('offline'));
+    delivery.ifoodMerchantRouting.mockResolvedValueOnce({state:'ENABLED'});
+    expect((await service.bindings([{restaurantId,merchantId}])).stores[0]).toMatchObject({menuFlow:'UNKNOWN',ifood:'ENABLED'});
+  });
+  it('reads legacy uppercase IDs and treats duplicate links as unknown',async()=>{
+    const {service,users,company}=setup();
+    users.find.mockResolvedValue([company]);
+    await service.bindings([{restaurantId:restaurantId.toUpperCase()}]);
+    expect(users.find).toHaveBeenCalledWith({where:{menuFlowCompanyId:{$regex:'^'+restaurantId+'
+    const {service,users,company}=setup();
+    const data={restaurantId,orderId} as any;
+    const receipt=await service.createDelivery(data);
+    expect(receipt).toMatchObject({accepted:false,localOwner:true,restaurantId,orderId,reason:'NOT_LINKED'});
+    users.find.mockResolvedValue([company]);
+    expect(await service.createDelivery(data)).toEqual(receipt);
+  });
+  it('iFood absence is only accepted with a durable claim and never for an enabled or historical delivery',async()=>{
+    const {service,delivery,routes}=setup();
+    const data={restaurantId,orderId,merchantId,action:'STATUS',reserveLocal:true} as const;
+    expect(await service.syncIfood({...data,reserveLocal:false})).toEqual({found:false,linked:false});
+    expect(await routes.read(routingKey('IFOOD',orderId,merchantId))).toBeNull();
+    delivery.ifoodMerchantRouting.mockResolvedValueOnce({state:'ENABLED'});
+    expect(await service.syncIfood(data)).toMatchObject({found:false,linked:true});
+    expect(await service.syncIfood(data)).toMatchObject({found:false,linked:false,localOwner:true,restaurantId,orderId,merchantId});
+    expect((await routes.claim(routingKey('IFOOD',orderId,merchantId),'RAPPIDEX',restaurantId,'IFOOD_INTEGRATION')).owner).toBe('OWN');
+    delivery.hasAnyIfoodDelivery.mockResolvedValueOnce(true);
+    expect(await service.syncIfood(data)).toMatchObject({found:false,linked:true});
+  });
+});
+,$options:'i'}},take:2});
+    users.find.mockResolvedValue([company,company]);
+    expect((await service.bindings([{restaurantId}])).stores[0].menuFlow).toBe('UNKNOWN');
+  });
   it('a confirmed absence reserves local delivery even if integration is later enabled',async()=>{
     const {service,users,company}=setup();
     const data={restaurantId,orderId} as any;

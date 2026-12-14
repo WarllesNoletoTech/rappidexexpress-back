@@ -13,6 +13,7 @@ import {
 import { MenuFlowDeliveryDto, MenuFlowIfoodDto } from './menuflow-integration.dto';
 import { MenuFlowStatusSyncService } from './menuflow-status-sync.service';
 import { MenuFlowRouteService,routingKey } from './menuflow-route.service';
+import { companyIdQuery,sameCompanyId } from './company-id';
 
 @Injectable()
 export class MenuFlowIntegrationService {
@@ -30,7 +31,9 @@ export class MenuFlowIntegrationService {
   ) {}
 
   private async binding(restaurantId:string){
-    const rows=await this.users.find({where:{menuFlowCompanyId:restaurantId} as any,take:2});
+    const query=companyIdQuery(restaurantId);
+    if(!query)return {state:'UNKNOWN' as const};
+    const rows=await this.users.find({where:{menuFlowCompanyId:query} as any,take:2});
     if(!rows.length)return {state:'NOT_LINKED' as const};
     if(rows.length!==1)return {state:'UNKNOWN' as const};
     const company=rows[0];
@@ -44,10 +47,13 @@ export class MenuFlowIntegrationService {
     // Bounded queries, no customer data, credentials or company details returned.
     for(let i=0;i<stores.length;i+=5){
       results.push(...await Promise.all(stores.slice(i,i+5).map(async s=>{
-        const b=await this.binding(s.restaurantId);
-        const iFood=s.merchantId?await this.deliveryService.ifoodMerchantRouting(s.merchantId):undefined;
-        return {restaurantId:s.restaurantId,merchantId:s.merchantId,menuFlow:b.state,
-          ifood:iFood?.state??'NOT_LINKED'};
+        // Channels are independent. An unavailable merchant or one corrupt
+        // company must not turn all other confirmed bindings into "disabled".
+        const [menuFlow,iFood]=await Promise.all([
+          this.binding(s.restaurantId).then(b=>b.state).catch(()=> 'UNKNOWN' as const),
+          s.merchantId?this.deliveryService.ifoodMerchantRouting(s.merchantId).then(b=>b.state).catch(()=> 'UNKNOWN' as const):Promise.resolve('NOT_LINKED' as const),
+        ]);
+        return {restaurantId:s.restaurantId,merchantId:s.merchantId,menuFlow,ifood:iFood};
       })));
     }
     return {version:1,stores:results};
@@ -80,7 +86,7 @@ export class MenuFlowIntegrationService {
       if(route.state!=='NOT_LINKED'&&route.state!=='DISABLED')return {found:false,linked:true};
       claim=await this.routes.claim(key,'OWN',data.restaurantId,route.state);
     }
-    if(claim.owner!=='OWN'||claim.restaurantId!==data.restaurantId||
+    if(claim.owner!=='OWN'||!sameCompanyId(claim.restaurantId,data.restaurantId)||
        await this.deliveryService.hasAnyIfoodDelivery(data.orderId,data.merchantId))return {found:false,linked:true};
     return {found:false,linked:false,localOwner:true,restaurantId:data.restaurantId,
       merchantId:data.merchantId,orderId:data.orderId};
@@ -91,7 +97,7 @@ export class MenuFlowIntegrationService {
       menuFlowOrderId: data.orderId,
     } as any);
     if (existing) {
-      if(existing.menuFlowCompanyId!==data.restaurantId)throw new ConflictException('Pedido vinculado a outro estabelecimento.');
+      if(!sameCompanyId(existing.menuFlowCompanyId,data.restaurantId))throw new ConflictException('Pedido vinculado a outro estabelecimento.');
       return {
         accepted: true,
         created: false,
@@ -103,14 +109,14 @@ export class MenuFlowIntegrationService {
     if(this.routes){
       const key=routingKey('MENU_FLOW',data.orderId);
       let claim=await this.routes.read(key);
-      if(claim&&claim.restaurantId!==data.restaurantId)throw new ConflictException('Reserva vinculada a outra loja.');
+      if(claim&&!sameCompanyId(claim.restaurantId,data.restaurantId))throw new ConflictException('Reserva vinculada a outra loja.');
       if(claim?.owner==='OWN')return this.localReceipt(data.restaurantId,data.orderId,claim.reason);
       const b=await this.binding(data.restaurantId);
       if(b.state==='UNKNOWN')throw new ConflictException('Vínculo Rappidex indisponível ou divergente. Não transfira o pedido.');
       if(!claim){
         claim=await this.routes.claim(key,b.state==='ENABLED'?'RAPPIDEX':'OWN',data.restaurantId,b.state);
       }
-      if(claim.restaurantId!==data.restaurantId)throw new ConflictException('Reserva vinculada a outra loja.');
+      if(!sameCompanyId(claim.restaurantId,data.restaurantId))throw new ConflictException('Reserva vinculada a outra loja.');
       if(claim.owner==='OWN')return this.localReceipt(data.restaurantId,data.orderId,claim.reason);
       if(b.state!=='ENABLED')throw new ConflictException('Pedido reservado à Rappidex. Regularize o vínculo antes de transferir.');
       establishment=b.company;
@@ -259,7 +265,7 @@ export class MenuFlowIntegrationService {
           menuFlowOrderId: data.orderId,
         } as any);
         if (duplicated) {
-          if(duplicated.menuFlowCompanyId!==data.restaurantId)throw new ConflictException('Pedido vinculado a outro estabelecimento.');
+          if(!sameCompanyId(duplicated.menuFlowCompanyId,data.restaurantId))throw new ConflictException('Pedido vinculado a outro estabelecimento.');
           return {
             accepted: true,
             created: false,
@@ -281,7 +287,7 @@ export class MenuFlowIntegrationService {
     if (!delivery) return { found: false, released: false };
     if (delivery.status !== StatusDelivery.AWAITING_RELEASE) return { found: true, released: false, delivery: DeliveryResult.fromEntity(delivery) };
     const company = await this.users.findOneBy({ id: delivery.establishment?.id } as any);
-    if (!company || !company.isActive || company.blocked || !company.menuFlowEnabled || company.menuFlowCompanyId !== delivery.menuFlowCompanyId) throw new ConflictException('Vínculo Menu Flow inativo ou inválido.');
+    if (!company || !company.isActive || company.blocked || !company.menuFlowEnabled || !sameCompanyId(company.menuFlowCompanyId,delivery.menuFlowCompanyId)) throw new ConflictException('Vínculo Menu Flow inativo ou inválido.');
     try {
       const updated = await this.deliveryService.releaseDelivery(delivery.id, { id: company.id, phone: company.phone || '', user: company.user, type: company.type, permission: company.permission, cityId: company.cityId });
       return { found: true, released: true, delivery: updated };
