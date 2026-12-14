@@ -33,9 +33,14 @@ export class MenuFlowIntegrationService {
     const company = await this.users.findOneBy({ menuFlowCompanyId: data.restaurantId });
     if (!company?.menuFlowEnabled || !company.useIfoodIntegration || !company.isActive || company.blocked ||
         ![UserType.SHOPKEEPER, UserType.SHOPKEEPERADMIN].includes(company.type)) {
-      return { found: false, linked: false };
+      return this.deliveryService.syncUnlinkedMenuFlowIfood(data);
     }
-    return this.deliveryService.syncMenuFlowIfood(company, data);
+    const result = await this.deliveryService.syncMenuFlowIfood(company, data);
+    if (result.found === false && !('isolated' in result) && (result.linked === false || data.action === 'ISOLATE_TEST')) {
+      const historical = await this.deliveryService.syncUnlinkedMenuFlowIfood(data);
+      if (historical.found || 'isolated' in historical) return historical;
+    }
+    return result;
   }
 
   async createDelivery(data: MenuFlowDeliveryDto) {

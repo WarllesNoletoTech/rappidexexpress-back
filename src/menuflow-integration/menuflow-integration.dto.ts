@@ -134,6 +134,6 @@ export class MenuFlowIfoodDto {
   @IsUUID()
   deliveryId?: string;
 
-  @IsIn(['STATUS', 'READY'])
-  action: 'STATUS' | 'READY';
+  @IsIn(['STATUS', 'READY', 'ISOLATE_TEST'])
+  action: 'STATUS' | 'READY' | 'ISOLATE_TEST';
 }

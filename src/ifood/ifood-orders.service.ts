@@ -15,6 +15,7 @@ import {
   UserType,
 } from '../shared/constants/enums.constants';
 import { IfoodAuthService } from './ifood-auth.service';
+import { isOfficialTestOrder } from './ifood-homologation-policy';
 import { IfoodHttpService } from './ifood-http.service';
 
 @Injectable()
@@ -574,6 +575,7 @@ export class IfoodOrdersService {
     merchantId?: string | null,
   ): Promise<CreateDeliveryDto> {
     const order = await this.getOrderDetails(orderId, merchantId);
+    if (isOfficialTestOrder(order)) throw new BadRequestException('Pedido de homologação não gera corrida no Rappidex.');
     const establishmentId = await this.resolveTargetShopkeeperId(
       order?.merchant?.id,
     );
@@ -753,7 +755,7 @@ export class IfoodOrdersService {
 
     if (normalizedMerchantId && merchantMap[normalizedMerchantId]) {
       const mapped = await this.userRepository.findOneBy({ id: merchantMap[normalizedMerchantId] });
-      if (mapped?.isActive && mapped.useIfoodIntegration && [UserType.SHOPKEEPER, UserType.SHOPKEEPERADMIN].includes(mapped.type)) return mapped.id;
+      if (mapped?.isActive && mapped.useIfoodIntegration && !mapped.ifoodMerchants?.some(m => m.merchantId === normalizedMerchantId && m.enabled === false) && [UserType.SHOPKEEPER, UserType.SHOPKEEPERADMIN].includes(mapped.type)) return mapped.id;
       return null;
     }
 
@@ -761,6 +763,7 @@ export class IfoodOrdersService {
       const merchantFilter = {
           useIfoodIntegration: true,
           type: { $in: [UserType.SHOPKEEPER, UserType.SHOPKEEPERADMIN] },
+          ifoodMerchants: { $not: { $elemMatch: { merchantId: normalizedMerchantId, enabled: false } } },
           $or: [
             { ifoodMerchantId: normalizedMerchantId },
             {

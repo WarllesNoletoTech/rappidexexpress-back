@@ -4,6 +4,7 @@ import { IfoodEventService } from './ifood-event.service';
 import { IfoodOrderLinkService } from './ifood-order-link.service';
 import { IfoodOrdersService } from './ifood-orders.service';
 import { IfoodReadinessService } from './ifood-readiness.service';
+import { isHomologationMerchant, isOfficialTestOrder } from './ifood-homologation-policy';
 
 @Injectable()
 export class IfoodImportService {
@@ -57,6 +58,7 @@ export class IfoodImportService {
     for (const eventReference of uniqueOrders) {
       const orderId = eventReference?.orderId;
       const merchantId = eventReference?.merchantId ?? null;
+      if (isHomologationMerchant(merchantId)) continue;
       pending.add(orderId);
 
       if (this.importingOrderIds.has(orderId)) {
@@ -116,6 +118,10 @@ export class IfoodImportService {
         );
         const realMerchantId = String(order?.merchant?.id || '').trim();
         if (!realMerchantId || (merchantId && realMerchantId !== merchantId)) throw new Error('Merchant do evento diverge dos detalhes oficiais.');
+        if (isOfficialTestOrder(order)) {
+          pending.delete(orderId);
+          continue;
+        }
         const existingRealMerchantLink =
           await this.ifoodOrderLinkService.findByIfoodOrderId(
             orderId,

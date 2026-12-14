@@ -230,6 +230,15 @@ export class DeliveryEntity {
   finishedAt: Date;
 
   @Column({ nullable: true })
+  ifoodLogisticsDetached?: boolean;
+  @Column({ nullable: true })
+  ifoodLogisticsDetachedAt?: Date;
+  @Column({ nullable: true })
+  ifoodLogisticsDetachedReason?: string;
+  @Column({ nullable: true })
+  ifoodMenuFlowAccepted?: boolean;
+
+  @Column({ nullable: true })
   ifoodClosedWithoutDelivery?: boolean;
 
   @Column({ nullable: true })

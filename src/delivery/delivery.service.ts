@@ -39,6 +39,7 @@ import {
   UserType,
 } from '../shared/constants/enums.constants';
 import { IfoodOrderLinkService } from '../ifood/ifood-order-link.service';
+import { isHomologationMerchant, isOfficialTestOrder } from '../ifood/ifood-homologation-policy';
 import { IfoodOrdersService } from '../ifood/ifood-orders.service';
 import { IfoodCreditsService } from '../ifood/ifood-credits.service';
 import { IfoodEventService } from '../ifood/ifood-event.service';
@@ -83,6 +84,9 @@ export class DeliveryService implements OnModuleInit {
   private ifoodWorkflowRunning = false;
   private ifoodHistoryRunning = false;
   private ifoodTerminalRunning = false;
+  private ifoodDetachRunning = false;
+  private ifoodDetachAfter = 0;
+  private ifoodDetachCursor = '';
   blockDeliverys = false;
   constructor(
     @InjectRepository(UserEntity)
@@ -750,6 +754,7 @@ export class DeliveryService implements OnModuleInit {
   }
 
   private async requestIfoodCancellation(delivery: DeliveryEntity) {
+    await this.rejectDetachedIfoodOperation(delivery);
     const link = await this.ifoodOrderLinkService.findByDeliveryId(delivery.id);
     if (!link?.ifoodOrderId || !link.merchantId) throw new BadRequestException('Vínculo iFood não confirmado.');
     if (delivery.status === StatusDelivery.FINISHED || this.ifoodTerminalCode(delivery.ifoodStatus) || delivery.ifoodFinalizationPending || delivery.ifoodOperationallyReleased) throw new BadRequestException('Entrega concluída ou com finalização solicitada.');
@@ -807,7 +812,7 @@ export class DeliveryService implements OnModuleInit {
   // Historical reconciliation is read-only with respect to finances and local
   // terminal status. Never reopen, finish, refund or pay a historical delivery.
   private async reconcileClosedIfoodDelivery(row: DeliveryEntity, event?: any) {
-    if (!row.ifoodOrderId || !row.ifoodMerchantId || row.menuFlowOrderId ||
+    if (row.ifoodLogisticsDetached || !row.ifoodOrderId || !row.ifoodMerchantId || row.menuFlowOrderId ||
         ![StatusDelivery.FINISHED,StatusDelivery.CANCELED].includes(row.status)) return;
     if (event?.merchantId && event.merchantId !== row.ifoodMerchantId) return;
     const code = this.ifoodTerminalCode(event?.fullCode || event?.code);
@@ -829,7 +834,7 @@ export class DeliveryService implements OnModuleInit {
     // Include terminal rows with stale workflow flags irrespective of age.
     const now = new Date();
     const rows = await this.deliveryRepository.find({where:{ifoodOrderId:{$type:'string'},ifoodMerchantId:{$type:'string'},
-      status:{$in:[StatusDelivery.FINISHED,StatusDelivery.CANCELED]},menuFlowOrderId:null,ifoodClosedWithoutDelivery:{$ne:true},
+      status:{$in:[StatusDelivery.FINISHED,StatusDelivery.CANCELED]},menuFlowOrderId:null,ifoodClosedWithoutDelivery:{$ne:true},ifoodLogisticsDetached:{$ne:true},
       $and:[{$or:[{ifoodTerminalRetryAt:null},{ifoodTerminalRetryAt:{$lte:now}}]},{$or:[
         {ifoodWorkflowAction:{$exists:true,$nin:[null,'']}},{ifoodWorkflowActionState:{$exists:true,$nin:[null,'']}},
         {ifoodFinalizationPending:true},{ifoodCancellationPending:true},
@@ -1765,6 +1770,7 @@ export class DeliveryService implements OnModuleInit {
     );
 
     this.validateMenuFlowStatusChange(deliveryFinded, deliveryData.status);
+    await this.rejectDetachedIfoodOperation(deliveryFinded);
 
     if (deliveryFinded.ifoodOrderId && (!deliveryFinded.isActive || [StatusDelivery.CANCELED, StatusDelivery.FINISHED].includes(deliveryFinded.status))) {
       throw new BadRequestException('Entrega encerrada não pode ser alterada.');
@@ -2360,12 +2366,18 @@ export class DeliveryService implements OnModuleInit {
       onCoursedAt = addHours(new Date(), -3);
     }
 
+    if (options?.creditOrderId && options.creditOrderId === ifoodOrderId && ifoodMerchantId &&
+        (isHomologationMerchant(ifoodMerchantId) || await this.ifoodOrdersService.resolveTargetShopkeeperId(ifoodMerchantId) !== establishment.id)) {
+      throw new ConflictException('Pedido iFood sem integração logística ativa ou de homologação.');
+    }
+    let ifoodMenuFlowAccepted = false;
     // Logistics uses the iFood order as the credit key. A store may use both
     // Gestor and Menu Flow, even when its default is to skip preparation.
     if (options?.creditOrderId && options.creditOrderId === ifoodOrderId && ifoodMerchantId &&
-        deliveryStatus === StatusDelivery.PENDING && !motoboy && establishment.useIfoodIntegration &&
+        [StatusDelivery.PENDING,StatusDelivery.AWAITING_RELEASE].includes(deliveryStatus) && !motoboy && establishment.useIfoodIntegration &&
         establishment.menuFlowEnabled && establishment.menuFlowCompanyId &&
         await this.menuFlowStatusSync?.acceptedInMenuFlow(establishment.menuFlowCompanyId, ifoodMerchantId, ifoodOrderId)) {
+      ifoodMenuFlowAccepted = true;
       deliveryStatus = StatusDelivery.AWAITING_RELEASE;
     }
 
@@ -2423,6 +2435,7 @@ export class DeliveryService implements OnModuleInit {
         ifoodMerchantName,
         ifoodImportedAt: ifoodOrderId ? addHours(new Date(), -3) : undefined,
         ifoodWorkflowV2: ifoodOrderId ? process.env.IFOOD_CONFIRMED_WORKFLOW !== 'false' : undefined,
+        ifoodMenuFlowAccepted: ifoodMenuFlowAccepted || undefined,
         source: menuFlow ? 'MENU_FLOW' : undefined,
         menuFlowOrderId: menuFlow?.orderId,
         menuFlowOrderNumber: menuFlow?.orderNumber,
@@ -2652,7 +2665,7 @@ export class DeliveryService implements OnModuleInit {
     }
     if (delivery.status === StatusDelivery.FINISHED) { this.logger.warn(`DIVERGENCIA_IFOOD_CANCELAMENTO orderId=${orderId} entrega já concluída; conferência necessária.`); return; }
     if (delivery.status === StatusDelivery.CANCELED) {
-      if (delivery.ifoodClosedWithoutDelivery) return;
+      if (delivery.ifoodClosedWithoutDelivery || delivery.ifoodLogisticsDetached) return;
       if (delivery.ifoodCancellationRefundPending) {
         await this.refundCreditForCanceledDelivery(delivery, 'Crédito estornado por cancelamento recebido do iFood.', orderId);
         await this.deliveryRepository.updateOne({id:delivery.id} as any,{$set:{ifoodCancellationRefundPending:false}} as any);
@@ -2975,14 +2988,161 @@ export class DeliveryService implements OnModuleInit {
     );
   }
 
+  // The live company, not its historical snapshot embedded in a delivery,
+  // owns the integration settings. Missing/ambiguous config is not authorization
+  // to transfer a real order.
+  private async detachedIfoodReason(row: DeliveryEntity, company?: UserEntity | null): Promise<string | null> {
+    if (!row.ifoodOrderId || !row.ifoodMerchantId || row.menuFlowOrderId || row.source === 'MENU_FLOW') return null;
+    if (isHomologationMerchant(row.ifoodMerchantId)) return 'MERCHANT_HOMOLOGACAO';
+    if (!row.establishment?.id) return null;
+    const live = company ?? await this.userRepository.findOneBy({id:row.establishment.id});
+    if (!live || live.id !== row.establishment?.id) return null;
+    if (live.useIfoodIntegration === false) return 'INTEGRACAO_IFOOD_DESATIVADA';
+    // Honor an explicitly removed merchant, but never interpret a conflicting
+    // mapping or a temporary API error as permission to take over a delivery.
+    if (live.useIfoodIntegration === true && (live.ifoodMerchantId !== undefined || Array.isArray(live.ifoodMerchants))) {
+      const configured = (live.ifoodMerchants || []).find(m => m.merchantId === row.ifoodMerchantId);
+      const declared = configured ? configured.enabled !== false : live.ifoodMerchantId === row.ifoodMerchantId;
+      if (!declared && await this.ifoodOrdersService.resolveTargetShopkeeperId(row.ifoodMerchantId) !== live.id) return 'MERCHANT_REMOVIDO';
+    }
+    if (live.menuFlowEnabled === false && (row.ifoodMenuFlowAccepted || row.releasedBy === 'MENU_FLOW_PDV')) return 'INTEGRACAO_MENU_FLOW_DESATIVADA';
+    return null;
+  }
+
+  private async detachUnassignedIfood(row: DeliveryEntity, reason: string) {
+    if (row.ifoodLogisticsDetached && !row.isActive) return true;
+    if (!row.isActive || !row.ifoodOrderId || !row.ifoodMerchantId || row.menuFlowOrderId || row.source === 'MENU_FLOW' ||
+        ![StatusDelivery.AWAITING_RELEASE,StatusDelivery.PENDING].includes(row.status) || this.isDeliveryAssigned(row) ||
+        row.onCoursedAt || row.arrivedAtStoreAt || row.collectedAt || row.arrivedAtDestinationAt || row.finishedAt ||
+        row.ifoodAssignDriverSynced || row.ifoodGoingToOriginSynced || row.ifoodArrivedAtOriginSynced || row.ifoodDispatchSynced ||
+        row.ifoodArrivedAtDestinationSynced || row.ifoodOperationallyReleased || row.ifoodCodeVerifiedAt ||
+        row.ifoodCancellationPending || row.ifoodFinalizationPending || row.ifoodCancellationRefundPending ||
+        row.ifoodWorkflowAction || this.ifoodProgressRank(row.ifoodStatus) || this.ifoodTerminalCode(row.ifoodStatus) ||
+        ['DSP','DISPATCHED'].includes(String(row.ifoodStatus || '').toUpperCase())) return false;
+    const events = this.verifiedIfoodEvents(await this.ifoodEventService.findByOrderId(row.ifoodOrderId),row.ifoodMerchantId);
+    if (events.some(event => [event.code,event.fullCode].some(code =>
+      this.ifoodProgressRank(code) || this.ifoodTerminalCode(code) || ['DSP','DISPATCHED'].includes(code)))) return false;
+    const now = new Date();
+    const result = await this.deliveryRepository.updateOne({
+      ...this.getUnassignedDeliveryCondition(),id:row.id, isActive:true,status:row.status,
+      'establishment.id':row.establishment.id,ifoodOrderId:row.ifoodOrderId,ifoodMerchantId:row.ifoodMerchantId,
+      ifoodStatus:row.ifoodStatus ?? null,ifoodLastEventAt:row.ifoodLastEventAt ?? null,updatedAt:row.updatedAt ?? null,
+      source:{$ne:'MENU_FLOW'},menuFlowOrderId:null,onCoursedAt:null,arrivedAtStoreAt:null,collectedAt:null,
+      arrivedAtDestinationAt:null,finishedAt:null,ifoodCodeVerifiedAt:null,
+      ifoodAssignDriverSynced:{$ne:true},ifoodGoingToOriginSynced:{$ne:true},ifoodArrivedAtOriginSynced:{$ne:true},
+      ifoodDispatchSynced:{$ne:true},ifoodArrivedAtDestinationSynced:{$ne:true},ifoodOperationallyReleased:{$ne:true},
+      ifoodCancellationPending:{$ne:true},ifoodFinalizationPending:{$ne:true},ifoodCancellationRefundPending:{$ne:true},
+      ifoodWorkflowAction:null,$or:[{ifoodWorkflowLeaseUntil:null},{ifoodWorkflowLeaseUntil:{$lte:now}}],
+    } as any,{$set:{
+      ...this.clearIfoodWorkflow(),status:StatusDelivery.CANCELED,isActive:false,updatedAt:addHours(now,-3),
+      ifoodLogisticsDetached:true,ifoodLogisticsDetachedAt:now,ifoodLogisticsDetachedReason:reason,
+    }} as any);
+    if (!result.modifiedCount) return false;
+    // Retain the unique order/link and audit fields so replay cannot re-import it.
+    // No call to cancellation, completion, or the credit ledger is made.
+    this.logger.log(`IFOOD_LOGISTICS_DETACHED deliveryId=${row.id} reason=${reason}`);
+    this.ordersGateway.emitDeliveryDeleted(row.id,row.establishment?.cityId);
+    return true;
+  }
+
+  private async rejectDetachedIfoodOperation(row: DeliveryEntity) {
+    if (!row.ifoodOrderId || this.isDeliveryAssigned(row)) return;
+    const reason = await this.detachedIfoodReason(row);
+    if (!reason) return;
+    await this.detachUnassignedIfood(row,reason);
+    throw new ConflictException('Integração logística desativada para este pedido. Atualize a lista.');
+  }
+
+  // Bounded sweep also repairs orders left behind before this release. It
+  // continues even without Menu Flow traffic and never archives assigned work.
+  async reconcileDetachedIfoodDeliveries() {
+    if (this.ifoodDetachRunning || Date.now() < this.ifoodDetachAfter) return;
+    this.ifoodDetachRunning = true;
+    this.ifoodDetachAfter = Date.now() + 15000;
+    try {
+      const rows = await this.deliveryRepository.find({where:{
+        ...this.getUnassignedDeliveryCondition(),isActive:true,ifoodOrderId:{$type:'string'},ifoodMerchantId:{$type:'string'},
+        menuFlowOrderId:null,source:{$ne:'MENU_FLOW'},status:{$in:[StatusDelivery.AWAITING_RELEASE,StatusDelivery.PENDING]},
+        ...(this.ifoodDetachCursor && {id:{$gt:this.ifoodDetachCursor}}),
+      } as any,order:{id:'ASC'},take:100});
+      this.ifoodDetachCursor = rows.length === 100 ? rows[rows.length-1].id : '';
+      const companies = new Map<string,UserEntity | null>();
+      for (const row of rows) {
+        try {
+          const id = row.establishment?.id;
+          if (!id) continue;
+          if (!companies.has(id)) companies.set(id,await this.userRepository.findOneBy({id}));
+          const company = companies.get(id);
+          if (!company) continue;
+          const reason = await this.detachedIfoodReason(row,company);
+          if (reason) await this.detachUnassignedIfood(row,reason);
+        } catch (error:any) { this.logger.warn(`Desvinculação iFood ${row.id}: ${error?.message || error}`); }
+      }
+    } finally { this.ifoodDetachRunning = false; }
+  }
+
+  // Read the original order even after the active integration ID was removed.
+  // A historical snapshot or the still-associated company ID must prove the
+  // restaurant relationship; a generic "not found" is never a detach receipt.
+  async syncUnlinkedMenuFlowIfood(data: {
+    restaurantId: string; merchantId: string; orderId: string; deliveryId?: string; action: 'STATUS' | 'READY' | 'ISOLATE_TEST';
+  }) {
+    const {merchantId,orderId} = data;
+    const link = await this.ifoodOrderLinkService.findByIfoodOrderId(orderId,merchantId);
+    if (link && data.deliveryId && data.deliveryId !== link.deliveryId) return {found:false,linked:false};
+    const candidate = link
+      ? await this.deliveryRepository.findOne({where:{id:link.deliveryId,ifoodOrderId:orderId,ifoodMerchantId:merchantId} as any})
+      : await this.findImportedIfoodDelivery(orderId,merchantId);
+    const proveTest = async () => {
+      if (isHomologationMerchant(merchantId)) return true;
+      if (data.action !== 'ISOLATE_TEST') return false;
+      const official = await this.ifoodOrdersService.getOrderDetails(orderId,merchantId);
+      return official?.id === orderId && official?.merchant?.id === merchantId && isOfficialTestOrder(official);
+    };
+    if (!candidate) {
+      if (!link && !data.deliveryId && data.action === 'ISOLATE_TEST' && await proveTest()) {
+        return {found:false,linked:false,isolated:true,orderId,merchantId};
+      }
+      return {found:false,linked:false};
+    }
+    const companyId = candidate.establishment?.id;
+    if (!companyId || (link && (companyId !== link.shopkeeperId || candidate.id !== link.deliveryId)) ||
+        (data.deliveryId && candidate.id !== data.deliveryId) || candidate.ifoodOrderId !== orderId ||
+        candidate.ifoodMerchantId !== merchantId || candidate.menuFlowOrderId || candidate.source === 'MENU_FLOW') return {found:false,linked:false};
+    const company = await this.userRepository.findOneBy({id:companyId});
+    const historical = candidate.establishment?.menuFlowCompanyId === data.restaurantId;
+    if (!company || (company.menuFlowCompanyId && company.menuFlowCompanyId !== data.restaurantId) ||
+        (!historical && company.menuFlowCompanyId !== data.restaurantId)) return {found:false,linked:false};
+    if (candidate.ifoodLogisticsDetached && !candidate.isActive) return {found:true,orderId,merchantId,deliveryId:candidate.id,status:'DESVINCULADO'};
+    const reason = await this.detachedIfoodReason(candidate,company) ||
+      (data.action === 'ISOLATE_TEST' && await proveTest() ? 'PEDIDO_HOMOLOGACAO' : null);
+    if (reason && !candidate.ifoodLogisticsDetached) await this.detachUnassignedIfood(candidate,reason);
+    const current = await this.deliveryRepository.findOne({where:{id:candidate.id,ifoodOrderId:orderId,ifoodMerchantId:merchantId,
+      'establishment.id':companyId,menuFlowOrderId:null,source:{$ne:'MENU_FLOW'}} as any});
+    if (!current) return {found:false,linked:false};
+    return {found:true,orderId,merchantId,deliveryId:current.id,
+      status:current.ifoodLogisticsDetached && !current.isActive ? 'DESVINCULADO' : current.status};
+  }
+
   async syncMenuFlowIfood(company: UserEntity, data: {
-    merchantId: string; orderId: string; deliveryId?: string; action: 'STATUS' | 'READY';
+    merchantId: string; orderId: string; deliveryId?: string; action: 'STATUS' | 'READY' | 'ISOLATE_TEST';
   }) {
     const { merchantId, orderId } = data;
     if (await this.ifoodOrdersService.resolveTargetShopkeeperId(merchantId) !== company.id) {
       return { found: false, linked: false };
     }
     const link = await this.ifoodOrderLinkService.findByIfoodOrderId(orderId, merchantId);
+    let isolation = isHomologationMerchant(merchantId);
+    if (data.action === 'ISOLATE_TEST' && !isolation) {
+      const official = await this.ifoodOrdersService.getOrderDetails(orderId,merchantId);
+      isolation = official?.id === orderId && official?.merchant?.id === merchantId && isOfficialTestOrder(official);
+      if (!isolation) throw new ConflictException('Pedido não identificado como homologação pelo iFood.');
+    }
+    if (!link && isolation && !data.deliveryId) {
+      // A competing import is prohibited by the official-test/merchant guards.
+      const existing = await this.findImportedIfoodDelivery(orderId,merchantId);
+      if (!existing) return {found:false,linked:false,isolated:true,orderId,merchantId};
+    }
     if (!link || link.shopkeeperId !== company.id || (data.deliveryId && data.deliveryId !== link.deliveryId)) {
       return { found: false, linked: true };
     }
@@ -2993,6 +3153,18 @@ export class DeliveryService implements OnModuleInit {
     const read = () => this.deliveryRepository.findOne({ where: key as any });
     let delivery = await read();
     if (!delivery) return { found: false, linked: true };
+    const reason = isolation ? 'PEDIDO_HOMOLOGACAO' : await this.detachedIfoodReason(delivery,company);
+    if (reason && !delivery.ifoodLogisticsDetached) {
+      await this.detachUnassignedIfood(delivery,reason);
+      delivery = await read();
+      if (!delivery) return {found:false,linked:true};
+    }
+    if (delivery.ifoodLogisticsDetached && !delivery.isActive) {
+      return {found:true,orderId,merchantId,deliveryId:delivery.id,status:'DESVINCULADO'};
+    }
+    // If detachment is refused because work has started, report it but never
+    // release or reassign the order on behalf of the disconnected integration.
+    if (reason || data.action === 'ISOLATE_TEST') return {found:true,orderId,merchantId,deliveryId:delivery.id,status:delivery.status};
 
     if (data.action === 'READY' && delivery.status === StatusDelivery.AWAITING_RELEASE &&
         delivery.isActive && !this.isDeliveryAssigned(delivery) && !delivery.ifoodCancellationPending &&
@@ -3061,6 +3233,7 @@ export class DeliveryService implements OnModuleInit {
       delivery.establishment?.cityId ?? userFinded.cityId,
     );
 
+    await this.rejectDetachedIfoodOperation(delivery);
     const motoboyIdFromBody = this.normalizeMotoboyId(data?.motoboyId);
     const motoboyIdAlreadySaved = this.normalizeMotoboyId(
       delivery?.motoboy?.id,
@@ -3547,6 +3720,7 @@ export class DeliveryService implements OnModuleInit {
     changedDelivery: Record<string, any>,
     motoboyFinded: UserEntity,
   ) {
+    await this.rejectDetachedIfoodOperation(deliveryFinded);
     const dateForUse = addHours(new Date(), -3);
 
     const deliveryToPersist = this.buildPersistableDelivery({

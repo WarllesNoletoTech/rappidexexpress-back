@@ -9,26 +9,26 @@ describe('Menu Flow and iFood Logistics', () => {
     const data = { restaurantId: 'a'.repeat(24), orderId: randomUUID(), merchantId: randomUUID(), action: 'READY' as const };
     const company = { id: randomUUID(), cityId: 'city', type: UserType.SHOPKEEPER, menuFlowCompanyId: data.restaurantId,
       menuFlowEnabled: true, isActive: true, useIfoodIntegration: true };
-    const row: any = { id: randomUUID(), establishment: company, isActive: true, ifoodOrderId: data.orderId,
+    const row: any = { id: randomUUID(), establishment: {...company}, isActive: true, ifoodOrderId: data.orderId,
       ifoodMerchantId: data.merchantId, status: StatusDelivery.AWAITING_RELEASE };
     const link = { shopkeeperId: company.id, deliveryId: row.id };
     const events: any[] = [];
     const repo = {
-      findOne: jest.fn(async () => ({ ...row })),
+      findOne: jest.fn(async (query:any) => query?.where?.['establishment.id'] && query.where['establishment.id'] !== row.establishment.id ? null : ({ ...row })),
       updateOne: jest.fn(async (query, update) => {
         if (query.status !== row.status) return { matchedCount: 0 };
         Object.assign(row, update.$set);
-        return { matchedCount: 1 };
+        return { matchedCount: 1, modifiedCount: 1 };
       }),
       save: jest.fn(async value => value),
     };
     const delivery = Object.assign(Object.create(DeliveryService.prototype), {
       logger: { log: jest.fn() },
-      deliveryRepository: repo, findOneUserById: async () => company, findCityEntityById: async () => null,
+      deliveryRepository: repo, userRepository: {findOneBy: async () => company}, findOneUserById: async () => company, findCityEntityById: async () => null,
       ifoodOrdersService: { resolveTargetShopkeeperId: async id => id === data.merchantId ? company.id : null },
       ifoodOrderLinkService: { findByIfoodOrderId: async id => id === data.orderId ? link : null },
       ifoodEventService: { findByOrderId: async () => events },
-      ordersGateway: { emitDeliveryUpdated: jest.fn(), emitDeliveryCreated: jest.fn() },
+      ordersGateway: { emitDeliveryUpdated: jest.fn(), emitDeliveryCreated: jest.fn(), emitDeliveryDeleted: jest.fn() },
       menuFlowStatusSync: { acceptedInMenuFlow: jest.fn() },
       ifoodCreditsService: { consumeCreditForOrder: jest.fn() }, notifyNewDeliveryInBackground: jest.fn(),
     });
@@ -76,9 +76,34 @@ describe('Menu Flow and iFood Logistics', () => {
     link.shopkeeperId = randomUUID();
     expect(await service.syncIfood(data)).toMatchObject({ found: false });
     company.menuFlowEnabled = false;
-    expect(await service.syncIfood(data)).toEqual({ found: false, linked: false });
-    expect(repo.findOne).not.toHaveBeenCalled();
+    // A known native Logistics delivery remains visible to the old PDV but cannot be released by it.
+    expect(await service.syncIfood(data)).toMatchObject({ found: false });
+    link.shopkeeperId = company.id;
+    expect(await service.syncIfood(data)).toMatchObject({found:true,status:StatusDelivery.AWAITING_RELEASE});
     expect(repo.updateOne).not.toHaveBeenCalled();
+  });
+
+  it('archives an unassigned order when the iFood integration is explicitly disabled, then returns a durable detach receipt', async () => {
+    const {service,data,company,row,repo,delivery}=setup();
+    row.status=StatusDelivery.PENDING;
+    company.useIfoodIntegration=false;
+    expect(await service.syncIfood(data)).toMatchObject({found:true,status:'DESVINCULADO',deliveryId:row.id});
+    expect(row).toMatchObject({status:StatusDelivery.CANCELED,isActive:false,ifoodLogisticsDetached:true});
+    expect(repo.updateOne.mock.calls[0][0]).toMatchObject({motoboy:null,ifoodOrderId:data.orderId,ifoodMerchantId:data.merchantId,isActive:true});
+    expect(delivery.ordersGateway.emitDeliveryDeleted).toHaveBeenCalledWith(row.id,row.establishment.cityId);
+    expect(delivery.ifoodCreditsService.consumeCreditForOrder).not.toHaveBeenCalled();
+    expect(await service.syncIfood(data)).toMatchObject({status:'DESVINCULADO'});
+    expect(repo.updateOne).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves an assigned or progressed order after disabling the integration', async () => {
+    for (const patch of [{motoboy:{id:'m'}},{collectedAt:new Date()},{ifoodCancellationPending:true},{ifoodStatus:'DISPATCHED'}]) {
+      const {service,data,company,row,repo}=setup();
+      company.useIfoodIntegration=false;
+      Object.assign(row,patch);
+      expect(await service.syncIfood(data)).toMatchObject({found:true,status:StatusDelivery.AWAITING_RELEASE});
+      expect(repo.updateOne).not.toHaveBeenCalled();
+    }
   });
 
   it('never reopens or reassigns an order with local or verified iFood progress', async () => {

@@ -23,6 +23,7 @@ export class IfoodWebhookService implements OnModuleInit, OnModuleDestroy {
   }
   private kickWorkflow() {
     void Promise.resolve(this.deliveryService.retryIfoodWorkflow?.()).catch(error => this.logger.error(`Recuperação iFood: ${error?.message || error}`));
+    void Promise.resolve(this.deliveryService.reconcileDetachedIfoodDeliveries?.()).catch(error => this.logger.error(`Desvinculação iFood: ${error?.message || error}`));
   }
   onModuleDestroy() { clearInterval(this.timer); }
   async enqueueIncomingEvents(events: any[]) {
