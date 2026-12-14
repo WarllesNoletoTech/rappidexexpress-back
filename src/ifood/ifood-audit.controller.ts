@@ -54,10 +54,10 @@ export class IfoodAuditController {
     const c=await this.users.findOneBy({id});
     if(!c||![UserType.SHOPKEEPER,UserType.SHOPKEEPERADMIN].includes(c.type))throw new NotFoundException('Empresa não encontrada.');
     const where:any={'establishment.id':id,ifoodOrderId:{$exists:true,$nin:['',null]}};
-    if(mode==='pending')where.$or=[{ifoodDriverHandoffReview:true},{ifoodWorkflowAction:{$exists:true,$nin:['',null]}},{ifoodCancellationPending:true},{ifoodFinalizationPending:true},{ifoodCancellationRefundPending:true},{feeResolutionStatus:'PENDING'},
+    if(mode==='pending')where.$or=[{ifoodDriverHandoffReview:true,status:{$nin:[StatusDelivery.FINISHED,StatusDelivery.CANCELED]}},{ifoodWorkflowAction:{$exists:true,$nin:['',null]}},{ifoodCancellationPending:true},{ifoodFinalizationPending:true},{ifoodCancellationRefundPending:true},{feeResolutionStatus:'PENDING',ifoodClosedWithoutDelivery:{$ne:true},ifoodLogisticsDetached:{$ne:true}},
       {status:StatusDelivery.FINISHED,manualFinishedAt:null,ifoodStatus:{$nin:['CON','CONCLUDED']}},
-      {status:StatusDelivery.CANCELED,ifoodStatus:{$nin:['CAN','CANCELLED','CANCELED']}},
-      {status:{$ne:StatusDelivery.FINISHED},ifoodStatus:{$in:['CON','CONCLUDED']}},
+      {status:StatusDelivery.CANCELED,ifoodStatus:{$nin:['CAN','CANCELLED','CANCELED']},ifoodClosedWithoutDelivery:{$ne:true},ifoodLogisticsDetached:{$ne:true}},
+      {status:{$ne:StatusDelivery.FINISHED},ifoodStatus:{$in:['CON','CONCLUDED']},ifoodClosedWithoutDelivery:{$ne:true}},
       {status:{$ne:StatusDelivery.CANCELED},ifoodStatus:{$in:['CAN','CANCELLED','CANCELED']}}];
     const deliveries=await this.deliveries.find({where,order:{createdAt:'DESC',id:'ASC'},skip:(p-1)*LIMIT,take:LIMIT+1});
     const rows=deliveries.slice(0,LIMIT);

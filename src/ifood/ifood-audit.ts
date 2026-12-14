@@ -8,6 +8,7 @@ export function auditCreditBalance(company: {ifoodOrdersReleased?:number; ifoodO
 export interface AuditDelivery {
   id:string; ifoodOrderId?:string; ifoodMerchantId?:string; ifoodDisplayId?:string; status:string;
   ifoodDriverHandoffReview?:boolean;
+  ifoodClosedWithoutDelivery?:boolean; ifoodLogisticsDetached?:boolean;
   ifoodStatus?:string; ifoodWorkflowAction?:string; ifoodWorkflowActionState?:string;
   ifoodCancellationPending?:boolean; ifoodFinalizationPending?:boolean; ifoodCancellationRefundPending?:boolean;
   ifoodOperationallyReleased?:boolean; ifoodCodeVerifiedAt?:Date; ifoodCodeVerificationState?:string; ifoodWorkflowLastHttpStatus?:number; ifoodWorkflowLastOutcome?:string;
@@ -28,7 +29,7 @@ export function auditDelivery(row:AuditDelivery, credits:AuditCredit[], links:Au
   const matching=links.filter(l=>l.ifoodOrderId===orderId&&l.merchantId===row.ifoodMerchantId);
   if (!matching.some(l=>l.deliveryId===row.id)) issues.push('Vínculo ausente ou divergente');
   if (matching.length>1) issues.push('Vínculos duplicados');
-  if (row.ifoodDriverHandoffReview) issues.push('Troca local de entregador registrada — identidade no iFood requer conferência');
+  if (row.ifoodDriverHandoffReview&&![StatusDelivery.FINISHED,StatusDelivery.CANCELED].includes(row.status as StatusDelivery)) issues.push('Troca local de entregador registrada — identidade no iFood requer conferência');
   if (row.ifoodWorkflowAction) issues.push(`Ação externa pendente: ${row.ifoodWorkflowActionState||'sem confirmação'}`);
   if (row.ifoodCancellationPending) issues.push('Cancelamento pendente');
   if (row.ifoodFinalizationPending) issues.push(row.status===StatusDelivery.FINISHED && row.ifoodCodeVerificationState==='VERIFIED' ? 'Código validado e entrega finalizada no Rappidex — confirmação externa pendente' : row.ifoodOperationallyReleased ? 'Código validado — motoboy liberado; confirmação financeira pendente' : 'Finalização pendente' + (row.ifoodCodeVerificationState ? ` (${row.ifoodCodeVerificationState})` : ''));
@@ -39,17 +40,18 @@ export function auditDelivery(row:AuditDelivery, credits:AuditCredit[], links:Au
   const external=String(row.ifoodStatus||'').toUpperCase();
   const canceled=row.status===StatusDelivery.CANCELED;
   const finished=row.status===StatusDelivery.FINISHED;
-  if ((canceled&&!['CAN','CANCELLED','CANCELED'].includes(external))||(!canceled&&['CAN','CANCELLED','CANCELED'].includes(external))) issues.push('Divergência de cancelamento');
-  if ((finished&&!['CON','CONCLUDED'].includes(external)&&!row.manualFinishedAt)||(!finished&&['CON','CONCLUDED'].includes(external))) issues.push('Divergência de conclusão');
+  const closedOutside=canceled&&row.ifoodClosedWithoutDelivery===true&&['CON','CONCLUDED'].includes(external);
+  if ((!closedOutside&&!row.ifoodLogisticsDetached&&canceled&&!['CAN','CANCELLED','CANCELED'].includes(external))||(!canceled&&['CAN','CANCELLED','CANCELED'].includes(external))) issues.push('Divergência de cancelamento');
+  if ((finished&&!['CON','CONCLUDED'].includes(external)&&!row.manualFinishedAt)||(!finished&&!closedOutside&&['CON','CONCLUDED'].includes(external))) issues.push('Divergência de conclusão');
   if (finished&&!row.motoboy?.id) issues.push('Finalizado sem motoboy');
   if (!hasConsume) issues.push('Consumo de crédito não localizado');
   if (hasRefund&&!hasConsume) issues.push('Estorno sem consumo localizado');
-  if (hasRefund&&!canceled) issues.push('Estorno em entrega não cancelada');
+  if (hasRefund&&(!canceled||closedOutside)) issues.push('Estorno em entrega sem cancelamento confirmado');
   if (consumes.length>1||refunds.length>1||[...consumes,...refunds].some(c=>c.amount!==1)) issues.push('Histórico de crédito divergente');
   if ((consumed.has(orderId)&&!consumes.length)||(refunded.has(orderId)&&!refunds.length)) issues.push('Marcador sem histórico de crédito');
-  if (canceled&&hasConsume&&!hasRefund) issues.push('Cancelado sem estorno localizado — conferir regra aplicável');
+  if (canceled&&!closedOutside&&!row.ifoodLogisticsDetached&&hasConsume&&!hasRefund) issues.push('Cancelado sem estorno localizado — conferir regra aplicável');
   const charge=row.establishmentDeliveryCharge, payout=row.motoboyDeliveryFee;
   const validFee=row.feeResolutionStatus!=='PENDING'&&money(charge)&&money(payout)&&payout<=charge;
-  if (!validFee) issues.push('Tarifa ou repasse pendente/inconsistente');
-  return {id:row.id,orderId,displayId:row.ifoodDisplayId||orderId,merchantId:row.ifoodMerchantId||'',status:row.status,externalStatus:external,action:row.ifoodWorkflowAction||'',createdAt:row.createdAt,issues,consumed:hasConsume,refunded:hasRefund,charge:validFee?charge:null,payout:validFee?payout:null,finished,manualFinished:!!row.manualFinishedAt};
+  if (!validFee&&!closedOutside&&!row.ifoodLogisticsDetached) issues.push('Tarifa ou repasse pendente/inconsistente');
+  return {id:row.id,orderId,displayId:row.ifoodDisplayId||orderId,merchantId:row.ifoodMerchantId||'',status:closedOutside?'CONCLUIDO_IFOOD_SEM_CORRIDA':row.status,externalStatus:external,action:row.ifoodWorkflowAction||'',createdAt:row.createdAt,issues,consumed:hasConsume,refunded:hasRefund,charge:validFee?charge:null,payout:validFee?payout:null,finished,manualFinished:!!row.manualFinishedAt};
 }

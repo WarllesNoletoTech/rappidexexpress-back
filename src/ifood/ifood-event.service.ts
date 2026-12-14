@@ -77,14 +77,23 @@ export class IfoodEventService implements OnModuleInit {
     const eventId = String(event?.id || '').trim();
     if (!eventId) return;
     try {
-      await this.ifoodEventRepository.updateOne({ eventId }, { $setOnInsert: {
-        eventId, orderId: event.orderId ?? '', merchantId: event.merchantId ?? '',
-        code: event.code ?? '', fullCode: event.fullCode ?? '', salesChannel: event.salesChannel ?? '',
-        createdAt: event.createdAt ?? '', verifiedSource: source, processedAt: new Date(),
-        acknowledged: source === 'WEBHOOK_VERIFIED', processingPending: true,
+      const identity={eventId,orderId:event.orderId??'',merchantId:event.merchantId??'',
+        code:event.code??'',fullCode:event.fullCode??''};
+      const inserted=await this.ifoodEventRepository.updateOne(identity, { $setOnInsert: {
+        ...identity,salesChannel:event.salesChannel??'',createdAt:event.createdAt??'',
+        verifiedSource:source,processedAt:new Date(),acknowledged:source==='WEBHOOK_VERIFIED',processingPending:true,
       } } as any, { upsert: true });
+      // An authenticated replay may repair an event persisted by the old
+      // polling implementation without source/processing flags. Verified
+      // duplicates are not requeued and identity must be identical.
+      if(inserted.matchedCount)await this.ifoodEventRepository.updateOne({...identity,
+        verifiedSource:{$nin:['POLLING','WEBHOOK_VERIFIED']}} as any,{$set:{verifiedSource:source,
+        processingPending:true,processingRetryAt:null,...(source==='WEBHOOK_VERIFIED'?{acknowledged:true}:{})}} as any);
     } catch (error: any) {
-      if (error?.code !== 11000 || !await this.findByEventId(eventId)) throw error;
+      if(error?.code!==11000)throw error;
+      const existing=await this.findByEventId(eventId);
+      if(!existing||existing.orderId!==(event.orderId??'')||existing.merchantId!==(event.merchantId??'')||
+         existing.code!==(event.code??'')||existing.fullCode!==(event.fullCode??''))throw error;
     }
   }
 

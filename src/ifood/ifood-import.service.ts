@@ -5,6 +5,7 @@ import { IfoodOrderLinkService } from './ifood-order-link.service';
 import { IfoodOrdersService } from './ifood-orders.service';
 import { IfoodReadinessService } from './ifood-readiness.service';
 import { isHomologationMerchant, isOfficialTestOrder } from './ifood-homologation-policy';
+import { verifiedTerminalEvidence,terminalCode } from './ifood-terminal-policy';
 
 @Injectable()
 export class IfoodImportService {
@@ -205,10 +206,12 @@ export class IfoodImportService {
 
         // Reconcile terminal events received between readiness and link creation.
         const terminalEvents = await this.ifoodEventService.findByOrderId(orderId);
-        const canceled = terminalEvents.find(e => e.merchantId === realMerchantId && (e.code === 'CAN' || e.fullCode === 'CANCELLED'));
-        const concluded = terminalEvents.find(e => e.merchantId === realMerchantId && (e.code === 'CON' || e.fullCode === 'CONCLUDED'));
-        if (canceled) await this.deliveryService.cancelDeliveryFromIfood(orderId, canceled);
-        else if (concluded) await this.deliveryService.finishDeliveryFromIfood(orderId, concluded);
+        const evidence=verifiedTerminalEvidence(terminalEvents,realMerchantId,orderId);
+        if(evidence.conflict)this.logger.warn('Eventos terminais conflitantes após importação: '+orderId);
+        else if(evidence.event){
+          if(terminalCode(evidence.event.fullCode||evidence.event.code)==='CANCELLED')await this.deliveryService.cancelDeliveryFromIfood(orderId,evidence.event);
+          else await this.deliveryService.finishDeliveryFromIfood(orderId,evidence.event);
+        }
         pending.delete(orderId);
         this.logger.log(
           `iFood: vínculo criado com sucesso | merchantId=${realMerchantId || merchantId || 'n/a'} orderId=${orderId} displayId=${order?.displayId ?? ''}`,
