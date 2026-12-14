@@ -118,7 +118,7 @@ export class IfoodImportService {
         );
         const realMerchantId = String(order?.merchant?.id || '').trim();
         if (!realMerchantId || (merchantId && realMerchantId !== merchantId)) throw new Error('Merchant do evento diverge dos detalhes oficiais.');
-        if (isOfficialTestOrder(order)) {
+        if (order?.id !== orderId || order.orderType !== 'DELIVERY' || order.delivery?.deliveredBy !== 'MERCHANT' || isOfficialTestOrder(order)) {
           pending.delete(orderId);
           continue;
         }

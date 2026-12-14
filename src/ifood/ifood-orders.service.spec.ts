@@ -13,6 +13,7 @@ describe('IfoodOrdersService', () => {
 
     jest.spyOn(service, 'getOrderDetails').mockResolvedValue({
       id: 'ifood-order-1',
+      orderType: 'DELIVERY',
       displayId: '1234',
       merchant: { id: 'merchant-1', name: 'Loja iFood' },
       customer: { name: 'Cliente Teste', phone: { number: '11999998888' } },
@@ -50,6 +51,21 @@ describe('IfoodOrdersService', () => {
       method: 'GET',
       url: 'https://merchant-api.ifood.com.br/order/v1.0/orders/order-123',
     }), expect.objectContaining({ refreshAccessToken: expect.any(Function) }));
+  });
+
+  it('rejects iFood carrier, pickup, unknown carrier, and terminal order before resolving the store', async () => {
+    const userRepository = {findOne: jest.fn()};
+    const service = makeService(userRepository);
+    for (const patch of [
+      {orderType:'DELIVERY', delivery:{deliveredBy:'IFOOD'}},
+      {orderType:'TAKEOUT', delivery:{deliveredBy:'MERCHANT'}},
+      {orderType:'DELIVERY', delivery:{}},
+      {orderType:'DELIVERY', delivery:{deliveredBy:'MERCHANT'},status:'CONCLUDED'}
+    ]) {
+      jest.spyOn(service,'getOrderDetails').mockResolvedValue({id:'ifood-order-1',merchant:{id:'merchant-1'},...patch} as any);
+      await expect(service.buildCreateDeliveryDto('ifood-order-1')).rejects.toThrow();
+    }
+    expect(userRepository.findOne).not.toHaveBeenCalled();
   });
 
   it('creates iFood delivery as PENDENTE when company skips preparation time', async () => {

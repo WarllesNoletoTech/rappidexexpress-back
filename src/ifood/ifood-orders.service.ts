@@ -575,6 +575,11 @@ export class IfoodOrdersService {
     merchantId?: string | null,
   ): Promise<CreateDeliveryDto> {
     const order = await this.getOrderDetails(orderId, merchantId);
+    if (order?.id !== orderId || !order?.merchant?.id || (merchantId && order.merchant.id !== merchantId) ||
+        order.orderType !== 'DELIVERY' || order.delivery?.deliveredBy !== 'MERCHANT')
+      throw new BadRequestException('Pedido não elegível para logística própria Rappidex.');
+    if (['CONCLUDED','CANCELLED','CANCELED'].includes(String(order.orderStatus ?? order.status ?? order.metadata?.status ?? '').toUpperCase()))
+      throw new BadRequestException('Pedido iFood encerrado.');
     if (isOfficialTestOrder(order)) throw new BadRequestException('Pedido de homologação não gera corrida no Rappidex.');
     const establishmentId = await this.resolveTargetShopkeeperId(
       order?.merchant?.id,
