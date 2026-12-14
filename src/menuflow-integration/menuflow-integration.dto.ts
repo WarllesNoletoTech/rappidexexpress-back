@@ -1,6 +1,8 @@
 import { Type } from 'class-transformer';
 import {
   IsArray,
+  ArrayMaxSize,
+  ArrayMinSize,
   IsBoolean,
   IsDateString,
   IsIn,
@@ -136,4 +138,17 @@ export class MenuFlowIfoodDto {
 
   @IsIn(['STATUS', 'READY', 'ISOLATE_TEST'])
   action: 'STATUS' | 'READY' | 'ISOLATE_TEST';
+
+  @IsOptional() @IsBoolean()
+  reserveLocal?:boolean;
+}
+
+class MenuFlowBindingQueryDto {
+  @IsMongoId() restaurantId:string;
+  @IsOptional() @IsUUID() merchantId?:string;
+}
+export class MenuFlowBindingsDto {
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(50)
+  @ValidateNested({each:true}) @Type(()=>MenuFlowBindingQueryDto)
+  stores:MenuFlowBindingQueryDto[];
 }

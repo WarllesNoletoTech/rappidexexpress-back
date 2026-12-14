@@ -803,6 +803,41 @@ export class IfoodOrdersService {
     return this.configService.get<string>('IFOOD_TARGET_SHOPKEEPER_ID') ?? null;
   }
 
+
+  // The existing resolver returns null both for no link and ambiguous mappings.
+  // Distinguish those cases before authorizing Menu Flow to take responsibility.
+  async merchantRouting(merchantId:string):Promise<{state:'ENABLED'|'NOT_LINKED'|'DISABLED'|'UNKNOWN';shopkeeperId?:string}> {
+    const map=this.getMerchantShopkeeperMap();
+    const raw=this.configService.get<string>('IFOOD_MERCHANT_SHOPKEEPER_MAP');
+    if(raw&&Object.keys(map).length===0){
+      try {const x=JSON.parse(raw);if(!x||Array.isArray(x)||typeof x!=='object')return {state:'UNKNOWN'};}
+      catch{return {state:'UNKNOWN'};}
+    }
+    const type={$in:[UserType.SHOPKEEPER,UserType.SHOPKEEPERADMIN]};
+    const rows=await this.userRepository.find({where:{type,$or:[
+      {ifoodMerchantId:merchantId},{ifoodMerchants:{$elemMatch:{merchantId}}}
+    ]} as any,take:100});
+    if(map[merchantId]){
+      const mapped=await this.userRepository.findOneBy({id:map[merchantId]});
+      if(!mapped||![UserType.SHOPKEEPER,UserType.SHOPKEEPERADMIN].includes(mapped.type))return {state:'UNKNOWN'};
+      if(!rows.some(u=>u.id===mapped.id))rows.push(mapped);
+    }
+    if(rows.length>=100)return {state:'UNKNOWN'};
+    const enabled=rows.filter(u=>u.useIfoodIntegration===true&&
+      !u.ifoodMerchants?.some(x=>x.merchantId===merchantId&&x.enabled===false));
+    if(enabled.length>1)return {state:'UNKNOWN'};
+    if(enabled.length===1){
+      const u=enabled[0];
+      if(!u.isActive||u.blocked||!u.cityId||(map[merchantId]&&map[merchantId]!==u.id))return {state:'UNKNOWN'};
+      if(await this.resolveTargetShopkeeperId(merchantId)!==u.id)return {state:'UNKNOWN'};
+      return {state:'ENABLED',shopkeeperId:u.id};
+    }
+    // Non-production test fallback is not proof of an absent merchant.
+    if(String(this.configService.get('NODE_ENV')).toLowerCase()!=='production'&&
+      this.configService.get<string>('IFOOD_TARGET_SHOPKEEPER_ID'))return {state:'UNKNOWN'};
+    return {state:rows.length?'DISABLED':'NOT_LINKED'};
+  }
+
   private getMerchantShopkeeperMap(): Record<string, string> {
     const rawMap = this.configService.get<string>(
       'IFOOD_MERCHANT_SHOPKEEPER_MAP',

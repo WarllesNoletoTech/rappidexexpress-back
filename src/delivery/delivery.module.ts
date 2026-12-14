@@ -12,6 +12,7 @@ import { OrdersGateway } from '../gateway/orders.gateway';
 import { IfoodModule } from '../ifood/ifood.module';
 import { MenuFlowStatusSyncService } from '../menuflow-integration/menuflow-status-sync.service';
 import { RegionsModule } from '../regions/regions.module';
+import { MenuFlowRouteModule } from '../menuflow-integration/menuflow-route.module';
 
 @Module({
   imports: [
@@ -23,6 +24,7 @@ import { RegionsModule } from '../regions/regions.module';
     ]),
     forwardRef(() => IfoodModule),
     RegionsModule,
+    MenuFlowRouteModule,
   ],
   controllers: [DeliveryController],
   providers: [DeliveryService, OrdersGateway, MenuFlowStatusSyncService],

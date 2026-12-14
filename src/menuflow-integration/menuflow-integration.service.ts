@@ -12,6 +12,7 @@ import {
 } from '../shared/constants/enums.constants';
 import { MenuFlowDeliveryDto, MenuFlowIfoodDto } from './menuflow-integration.dto';
 import { MenuFlowStatusSyncService } from './menuflow-status-sync.service';
+import { MenuFlowRouteService,routingKey } from './menuflow-route.service';
 
 @Injectable()
 export class MenuFlowIntegrationService {
@@ -25,22 +26,64 @@ export class MenuFlowIntegrationService {
     @Inject(forwardRef(() => DeliveryService))
     private readonly deliveryService: DeliveryService,
     private readonly statusSync: MenuFlowStatusSyncService,
+    private readonly routes?: MenuFlowRouteService,
   ) {}
+
+  private async binding(restaurantId:string){
+    const rows=await this.users.find({where:{menuFlowCompanyId:restaurantId} as any,take:2});
+    if(!rows.length)return {state:'NOT_LINKED' as const};
+    if(rows.length!==1)return {state:'UNKNOWN' as const};
+    const company=rows[0];
+    if(![UserType.SHOPKEEPER,UserType.SHOPKEEPERADMIN].includes(company.type))return {state:'UNKNOWN' as const};
+    if(company.menuFlowEnabled!==true)return {state:'DISABLED' as const,company};
+    if(!company.isActive||company.blocked||!company.cityId)return {state:'UNKNOWN' as const,company};
+    return {state:'ENABLED' as const,company};
+  }
+  async bindings(stores:{restaurantId:string;merchantId?:string}[]){
+    const results=[];
+    // Bounded queries, no customer data, credentials or company details returned.
+    for(let i=0;i<stores.length;i+=5){
+      results.push(...await Promise.all(stores.slice(i,i+5).map(async s=>{
+        const b=await this.binding(s.restaurantId);
+        const iFood=s.merchantId?await this.deliveryService.ifoodMerchantRouting(s.merchantId):undefined;
+        return {restaurantId:s.restaurantId,merchantId:s.merchantId,menuFlow:b.state,
+          ifood:iFood?.state??'NOT_LINKED'};
+      })));
+    }
+    return {version:1,stores:results};
+  }
+  private localReceipt(restaurantId:string,orderId:string,reason:string){
+    return {accepted:false,created:false,reason:reason==='DISABLED'?'INTEGRATION_DISABLED':'NOT_LINKED',
+      localOwner:true,restaurantId,orderId};
+  }
 
   // Only reconcile an existing Logistics delivery. Never create a Menu Flow
   // delivery, change its source or consume another credit for the same order.
   async syncIfood(data: MenuFlowIfoodDto) {
-    const company = await this.users.findOneBy({ menuFlowCompanyId: data.restaurantId });
-    if (!company?.menuFlowEnabled || !company.useIfoodIntegration || !company.isActive || company.blocked ||
-        ![UserType.SHOPKEEPER, UserType.SHOPKEEPERADMIN].includes(company.type)) {
-      return this.deliveryService.syncUnlinkedMenuFlowIfood(data);
+    const company = this.routes?(await this.binding(data.restaurantId)).company:await this.users.findOneBy({ menuFlowCompanyId: data.restaurantId });
+    const eligible=company?.menuFlowEnabled&&company.useIfoodIntegration&&company.isActive&&!company.blocked&&
+      [UserType.SHOPKEEPER,UserType.SHOPKEEPERADMIN].includes(company.type);
+    let result=eligible?await this.deliveryService.syncMenuFlowIfood(company!,data):
+      await this.deliveryService.syncUnlinkedMenuFlowIfood(data);
+    if(eligible&&result.found===false&&!('isolated' in result)&&(result.linked===false||data.action==='ISOLATE_TEST')){
+      const historical=await this.deliveryService.syncUnlinkedMenuFlowIfood(data);
+      if(historical.found||'isolated' in historical)result=historical;
     }
-    const result = await this.deliveryService.syncMenuFlowIfood(company, data);
-    if (result.found === false && !('isolated' in result) && (result.linked === false || data.action === 'ISOLATE_TEST')) {
-      const historical = await this.deliveryService.syncUnlinkedMenuFlowIfood(data);
-      if (historical.found || 'isolated' in historical) return historical;
+    if(result.found||data.action==='ISOLATE_TEST'||!this.routes||data.reserveLocal!==true)return result;
+    // An enabled Logistics merchant remains remote even when import has not run
+    // yet, and an orphaned or foreign order never authorizes local dispatch.
+    if(await this.deliveryService.hasAnyIfoodDelivery(data.orderId,data.merchantId))return {found:false,linked:true};
+    const key=routingKey('IFOOD',data.orderId,data.merchantId);
+    let claim=await this.routes.read(key);
+    if(!claim){
+      const route=await this.deliveryService.ifoodMerchantRouting(data.merchantId);
+      if(route.state!=='NOT_LINKED'&&route.state!=='DISABLED')return {found:false,linked:true};
+      claim=await this.routes.claim(key,'OWN',data.restaurantId,route.state);
     }
-    return result;
+    if(claim.owner!=='OWN'||claim.restaurantId!==data.restaurantId||
+       await this.deliveryService.hasAnyIfoodDelivery(data.orderId,data.merchantId))return {found:false,linked:true};
+    return {found:false,linked:false,localOwner:true,restaurantId:data.restaurantId,
+      merchantId:data.merchantId,orderId:data.orderId};
   }
 
   async createDelivery(data: MenuFlowDeliveryDto) {
@@ -48,6 +91,7 @@ export class MenuFlowIntegrationService {
       menuFlowOrderId: data.orderId,
     } as any);
     if (existing) {
+      if(existing.menuFlowCompanyId!==data.restaurantId)throw new ConflictException('Pedido vinculado a outro estabelecimento.');
       return {
         accepted: true,
         created: false,
@@ -55,8 +99,23 @@ export class MenuFlowIntegrationService {
       };
     }
 
-    const establishment = await this.users.findOne({
-      where: { menuFlowCompanyId: data.restaurantId } as any,
+    let establishment:UserEntity|null|undefined;
+    if(this.routes){
+      const key=routingKey('MENU_FLOW',data.orderId);
+      let claim=await this.routes.read(key);
+      if(claim&&claim.restaurantId!==data.restaurantId)throw new ConflictException('Reserva vinculada a outra loja.');
+      if(claim?.owner==='OWN')return this.localReceipt(data.restaurantId,data.orderId,claim.reason);
+      const b=await this.binding(data.restaurantId);
+      if(b.state==='UNKNOWN')throw new ConflictException('Vínculo Rappidex indisponível ou divergente. Não transfira o pedido.');
+      if(!claim){
+        claim=await this.routes.claim(key,b.state==='ENABLED'?'RAPPIDEX':'OWN',data.restaurantId,b.state);
+      }
+      if(claim.restaurantId!==data.restaurantId)throw new ConflictException('Reserva vinculada a outra loja.');
+      if(claim.owner==='OWN')return this.localReceipt(data.restaurantId,data.orderId,claim.reason);
+      if(b.state!=='ENABLED')throw new ConflictException('Pedido reservado à Rappidex. Regularize o vínculo antes de transferir.');
+      establishment=b.company;
+    }else establishment=await this.users.findOne({
+      where:{menuFlowCompanyId:data.restaurantId} as any,
     });
 
     if (!establishment) {
@@ -200,6 +259,7 @@ export class MenuFlowIntegrationService {
           menuFlowOrderId: data.orderId,
         } as any);
         if (duplicated) {
+          if(duplicated.menuFlowCompanyId!==data.restaurantId)throw new ConflictException('Pedido vinculado a outro estabelecimento.');
           return {
             accepted: true,
             created: false,

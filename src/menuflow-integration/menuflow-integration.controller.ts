@@ -1,5 +1,5 @@
-import { Body, Controller, Param, Post, UseGuards } from '@nestjs/common';
-import { MenuFlowDeliveryDto, MenuFlowIfoodDto } from './menuflow-integration.dto';
+import { Body, Controller, HttpCode, Param, Post, UseGuards } from '@nestjs/common';
+import { MenuFlowDeliveryDto, MenuFlowIfoodDto, MenuFlowBindingsDto } from './menuflow-integration.dto';
 import { MenuFlowIntegrationGuard } from './menuflow-integration.guard';
 import { MenuFlowIntegrationService } from './menuflow-integration.service';
 
@@ -7,6 +7,10 @@ import { MenuFlowIntegrationService } from './menuflow-integration.service';
 @UseGuards(MenuFlowIntegrationGuard)
 export class MenuFlowIntegrationController {
   constructor(private readonly integration: MenuFlowIntegrationService) {}
+
+  @Post('companies/status')
+  @HttpCode(200)
+  bindings(@Body() body:MenuFlowBindingsDto){return this.integration.bindings(body.stores);}
 
   @Post('ifood/sync')
   syncIfood(@Body() body: MenuFlowIfoodDto) {

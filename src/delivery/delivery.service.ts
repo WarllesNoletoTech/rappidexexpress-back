@@ -46,6 +46,7 @@ import { IfoodEventService } from '../ifood/ifood-event.service';
 import { sendNotificationsFor } from 'src/shared/utils/notification.functions';
 import { OrdersGateway } from '../gateway/orders.gateway';
 import { MenuFlowStatusSyncService } from '../menuflow-integration/menuflow-status-sync.service';
+import { MenuFlowRouteService,routingKey } from '../menuflow-integration/menuflow-route.service';
 
 type DashboardDateRange = {
   createdIn: string;
@@ -108,6 +109,7 @@ export class DeliveryService implements OnModuleInit {
     @Inject(forwardRef(() => IfoodEventService))
     private readonly ifoodEventService: IfoodEventService,
     @Optional() private readonly menuFlowStatusSync?: MenuFlowStatusSyncService,
+    private readonly menuFlowRoutes?: MenuFlowRouteService,
   ) {}
 
   private queueMenuFlowStatus(delivery: DeliveryEntity) {
@@ -2370,6 +2372,12 @@ export class DeliveryService implements OnModuleInit {
         (isHomologationMerchant(ifoodMerchantId) || await this.ifoodOrdersService.resolveTargetShopkeeperId(ifoodMerchantId) !== establishment.id)) {
       throw new ConflictException('Pedido iFood sem integração logística ativa ou de homologação.');
     }
+    if(ifoodOrderId&&ifoodMerchantId&&this.menuFlowRoutes){
+      const claim=await this.menuFlowRoutes.claim(routingKey('IFOOD',ifoodOrderId,ifoodMerchantId),'RAPPIDEX',establishment.menuFlowCompanyId||'', 'IFOOD_INTEGRATION');
+      if(claim.owner!=='RAPPIDEX')throw new ConflictException('Pedido reservado à logística própria Menu Flow.');
+      if(claim.restaurantId&&establishment.menuFlowCompanyId&&claim.restaurantId!==establishment.menuFlowCompanyId)
+        throw new ConflictException('Reserva iFood vinculada a outro estabelecimento.');
+    }
     let ifoodMenuFlowAccepted = false;
     // Logistics uses the iFood order as the credit key. A store may use both
     // Gestor and Menu Flow, even when its default is to skip preparation.
@@ -3084,6 +3092,16 @@ export class DeliveryService implements OnModuleInit {
   // Read the original order even after the active integration ID was removed.
   // A historical snapshot or the still-associated company ID must prove the
   // restaurant relationship; a generic "not found" is never a detach receipt.
+  async ifoodMerchantRouting(merchantId:string){
+    return this.ifoodOrdersService.merchantRouting(merchantId);
+  }
+
+  // Refuse local ownership when even a historical or orphaned native link exists.
+  async hasAnyIfoodDelivery(orderId:string,merchantId:string){
+    return !!(await this.ifoodOrderLinkService.findByIfoodOrderId(orderId,merchantId)||
+      await this.findImportedIfoodDelivery(orderId,merchantId));
+  }
+
   async syncUnlinkedMenuFlowIfood(data: {
     restaurantId: string; merchantId: string; orderId: string; deliveryId?: string; action: 'STATUS' | 'READY' | 'ISOLATE_TEST';
   }) {
