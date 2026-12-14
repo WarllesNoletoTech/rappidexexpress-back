@@ -104,6 +104,14 @@ export class DeliveryController {
     );
   }
 
+  @Post(':deliveryId/close-ifood-without-delivery')
+  @UseGuards(JwtAuthGuard)
+  async closeIfoodWithoutDelivery(@Param() param: DeliveryParamsDto, @User() user: UserRequest,
+    @Body() input: { confirmed?: boolean; reason?: string }) {
+    if (user.type !== UserType.SUPERADMIN) throw new ForbiddenException('Somente o super admin pode executar esta operação.');
+    return this.deliveryService.closeIfoodWithoutDelivery(param.deliveryId,user,input);
+  }
+
   @Put(':deliveryId/release')
   @UseGuards(JwtAuthGuard)
   async releaseDelivery(

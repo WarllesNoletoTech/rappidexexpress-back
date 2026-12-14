@@ -127,6 +127,15 @@ export class DeliveryResult {
   ifoodStatus?: string;
 
   @Expose()
+  ifoodClosedWithoutDelivery?: boolean;
+
+  @Expose()
+  ifoodClosedWithoutDeliveryAt?: Date;
+
+  @Expose()
+  ifoodClosedWithoutDeliveryReason?: string;
+
+  @Expose()
   ifoodCancellationPending?: boolean;
 
   @Expose()

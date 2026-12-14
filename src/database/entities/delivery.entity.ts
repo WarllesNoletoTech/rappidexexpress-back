@@ -230,6 +230,18 @@ export class DeliveryEntity {
   finishedAt: Date;
 
   @Column({ nullable: true })
+  ifoodClosedWithoutDelivery?: boolean;
+
+  @Column({ nullable: true })
+  ifoodClosedWithoutDeliveryAt?: Date;
+
+  @Column({ nullable: true })
+  ifoodClosedWithoutDeliveryBy?: string;
+
+  @Column({ nullable: true })
+  ifoodClosedWithoutDeliveryReason?: string;
+
+  @Column({ nullable: true })
   manualFinishedById?: string;
 
   @Column({ nullable: true })

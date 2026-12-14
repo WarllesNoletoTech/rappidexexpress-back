@@ -189,6 +189,57 @@ describe('DeliveryService', () => {
     });
   });
 
+
+  describe('encerramento iFood sem corrida Rappidex', () => {
+    const actor = { id: 'superadmin-1', type: UserType.SUPERADMIN, cityId: 'city-1' };
+    const input = { confirmed: true, reason: 'Entrega realizada fora do Rappidex.' };
+    const row = { id: 'delivery-1', isActive: true, status: StatusDelivery.AWAITING_RELEASE,
+      establishment: { id: 'shop-1', cityId: 'city-1' }, ifoodOrderId: 'ifood-1',
+      ifoodMerchantId: 'merchant-1', ifoodStatus: 'CONCLUDED', ifoodCancellationPending: true,
+      updatedAt: new Date(), motoboy: null };
+    const prepare = (overrides: any = {}) => {
+      const delivery = { ...row, ...overrides };
+      userRepository.findOneBy.mockResolvedValue(actor);
+      deliveryRepository.findOne.mockResolvedValue(delivery);
+      ifoodOrderLinkService.findByDeliveryId.mockResolvedValue({ ifoodOrderId: row.ifoodOrderId, merchantId: row.ifoodMerchantId });
+      return delivery;
+    };
+    it('arquiva o pedido sem corrida, preserva valores e status externo e não aciona o iFood', async () => {
+      const delivery = prepare();
+      deliveryRepository.updateOne.mockResolvedValue({ modifiedCount: 1 });
+      deliveryRepository.findOneByOrFail.mockResolvedValue({ ...delivery, status: StatusDelivery.CANCELED, isActive: false, ifoodClosedWithoutDelivery: true });
+      const result = await service.closeIfoodWithoutDelivery(row.id, actor as any, input);
+      expect(result.ifoodClosedWithoutDelivery).toBe(true);
+      const [condition, update] = deliveryRepository.updateOne.mock.calls[0];
+      expect(condition).toEqual(expect.objectContaining({ status: StatusDelivery.AWAITING_RELEASE, isActive: true, motoboy: null, ifoodStatus: 'CONCLUDED' }));
+      expect(update.$set).toEqual(expect.objectContaining({ status: StatusDelivery.CANCELED, isActive: false,
+        ifoodClosedWithoutDelivery: true, ifoodCancellationPending: false, ifoodFinalizationPending: false,
+        ifoodClosedWithoutDeliveryBy: actor.id, ifoodClosedWithoutDeliveryReason: input.reason }));
+      for (const key of ['ifoodStatus','motoboy','motoboyDeliveryFee','establishmentDeliveryCharge','finishedAt']) expect(update.$set).not.toHaveProperty(key);
+      expect(ifoodOrdersService.requestCancellation).not.toHaveBeenCalled();
+      expect(ifoodOrdersService.verifyDeliveryCode).not.toHaveBeenCalled();
+    });
+    it.each([{motoboy:{id:'moto-1'}},{collectedAt:new Date()},{ifoodStatus:'CANCELLED'},
+      {ifoodCancellationRefundPending:true},{menuFlowOrderId:'menu-1'},{ifoodAssignDriverSynced:true}])('bloqueia registro incompatível: %j', async overrides => {
+      prepare(overrides);
+      await expect(service.closeIfoodWithoutDelivery(row.id, actor as any, input)).rejects.toThrow();
+      expect(deliveryRepository.updateOne).not.toHaveBeenCalled();
+    });
+    it('exige confirmação e superadministrador real', async () => {
+      prepare();
+      await expect(service.closeIfoodWithoutDelivery(row.id, actor as any, {confirmed:false,reason:input.reason})).rejects.toThrow();
+      userRepository.findOneBy.mockResolvedValue({...actor,type:UserType.ADMIN});
+      await expect(service.closeIfoodWithoutDelivery(row.id, actor as any, input)).rejects.toThrow('Somente o super admin');
+      expect(deliveryRepository.updateOne).not.toHaveBeenCalled();
+    });
+    it('não duplica o encerramento em nova tentativa', async () => {
+      prepare({ifoodClosedWithoutDelivery:true,status:StatusDelivery.CANCELED,isActive:false});
+      const result = await service.closeIfoodWithoutDelivery(row.id, actor as any, input);
+      expect(result.ifoodClosedWithoutDelivery).toBe(true);
+      expect(deliveryRepository.updateOne).not.toHaveBeenCalled();
+    });
+  });
+
   describe('finalização LOCAL excepcional do iFood (só SUPERADMIN)', () => {
     const superAdmin = { id: 'superadmin-1', type: UserType.SUPERADMIN, cityId: 'city-1' };
     const delivery = {
