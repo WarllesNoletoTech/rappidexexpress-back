@@ -7,5 +7,5 @@ export function isHomologationMerchant(merchantId?: string | null) {
 }
 
 export function isOfficialTestOrder(order: any) {
-  return order?.test === true || isHomologationMerchant(order?.merchant?.id);
+  return order?.test === true || order?.isTest === true || isHomologationMerchant(order?.merchant?.id);
 }
