@@ -57,6 +57,7 @@ describe('IfoodPollingService', () => {
           groups: 'ORDER,DELIVERY',
         }),
       }),
+      expect.objectContaining({refreshAccessToken: expect.any(Function)}),
     );
   });
 });

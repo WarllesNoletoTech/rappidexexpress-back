@@ -10,7 +10,7 @@ describe('IfoodWebhookService', () => {
   it('mantém cancelamento pendente se o processamento falhar', async () => {
     const events = {pendingProcessing: jest.fn().mockResolvedValue([{eventId:'evt',orderId:'ord',code:'CAN'}]),completeProcessing:jest.fn()};
     const delivery = {updateExternalIfoodStatus: jest.fn(),cancelDeliveryFromIfood:jest.fn().mockRejectedValueOnce(new Error('falha')).mockResolvedValueOnce(undefined)};
-    const service = new IfoodWebhookService(events as any,{importFromEvents:jest.fn()} as any,delivery as any);
+    const service = new IfoodWebhookService(events as any,{isEligibleImportEvent: () => false, importFromEvents:jest.fn()} as any,delivery as any);
     await service.drain(); expect(events.completeProcessing).not.toHaveBeenCalled();
     await service.drain(); expect(events.completeProcessing).toHaveBeenCalledWith('evt');
   });

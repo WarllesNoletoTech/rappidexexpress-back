@@ -58,6 +58,10 @@ export class UpdateDeliveryDto {
   @IsOptional()
   deliveryCode?: string;
 
+  @IsOptional()
+  @IsIn(['ENTREGUE_AO_CLIENTE'])
+  ifoodLocalConfirmation?: string;
+
   @IsEnum(PaymentType)
   @IsOptional()
   payment?: PaymentType;

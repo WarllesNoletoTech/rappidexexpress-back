@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ObjectId } from 'mongodb';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { MenuFlowRouteService } from '../menuflow-integration/menuflow-route.service';
 import { DeliveryService } from './delivery.service';
 import {
   CityEntity,
@@ -33,6 +34,7 @@ describe('DeliveryService', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         DeliveryService,
+        { provide: MenuFlowRouteService, useValue: {claim: jest.fn().mockResolvedValue({owner:'RAPPIDEX'})} },
         { provide: RegionsService, useValue: {calculate: jest.fn().mockReturnValue({feeResolutionStatus:'FIXED',establishmentDeliveryCharge:10,platformServiceFee:0})} },
         {
           provide: getRepositoryToken(UserEntity),
@@ -548,13 +550,20 @@ describe('DeliveryService', () => {
   });
 
   it('deve validar código de entrega quando houver DELIVERY_DROP_CODE_REQUESTED', async () => {
+    jest.spyOn(service as any, 'simpleIfoodWorkflow').mockReturnValue(false);
+    deliveryRepository.updateOne.mockResolvedValue({ matchedCount: 1 });
+    ifoodOrdersService.getOrderDetails.mockResolvedValue({ status: 'DISPATCHED' });
+    ifoodOrdersService.getOrderState.mockResolvedValue({ status: 'DISPATCHED' });
     ifoodOrderLinkService.findByDeliveryId.mockResolvedValue({
       ifoodOrderId: 'ifood-3',
       merchantId: 'merchant-3',
     });
     ifoodEventService.hasDeliveryDropCodeRequested.mockResolvedValue(true);
 
-    await (service as any).syncIfoodIfNeeded(
+    jest.spyOn(service as any, 'retryIfoodWorkflow').mockResolvedValue(undefined);
+    ifoodOrdersService.verifyDeliveryCode.mockResolvedValue({ httpStatus: 202 });
+    deliveryRepository.findOneByOrFail.mockResolvedValue({ id: 'delivery-3' });
+    await expect((service as any).syncIfoodIfNeeded(
       {
         id: 'delivery-3',
         status: StatusDelivery.AWAITING_CODE,
@@ -562,7 +571,7 @@ describe('DeliveryService', () => {
       },
       {},
       { status: StatusDelivery.FINISHED, deliveryCode: '1234' },
-    );
+    )).rejects.toThrow('Código enviado. Aguardando confirmação do iFood.');
 
     expect(
       ifoodOrdersService.notifyArrivedAtDestination,
@@ -575,6 +584,10 @@ describe('DeliveryService', () => {
   });
 
   it('deve rejeitar finalização quando não houver evento DELIVERY_DROP_CODE_REQUESTED', async () => {
+    jest.spyOn(service as any, 'simpleIfoodWorkflow').mockReturnValue(false);
+    deliveryRepository.updateOne.mockResolvedValue({ matchedCount: 1 });
+    ifoodOrdersService.getOrderDetails.mockResolvedValue({ status: 'DISPATCHED' });
+    ifoodOrdersService.getOrderState.mockResolvedValue({ status: 'DISPATCHED' });
     ifoodOrderLinkService.findByDeliveryId.mockResolvedValue({
       ifoodOrderId: 'ifood-4',
       merchantId: 'merchant-4',
@@ -591,10 +604,12 @@ describe('DeliveryService', () => {
         {},
         { status: StatusDelivery.FINISHED, deliveryCode: '9999' },
       ),
-    ).rejects.toThrow('DELIVERY_DROP_CODE_REQUESTED');
+    ).rejects.toThrow('Aguardando confirmação de conclusão ou solicitação do código pelo iFood.');
   });
 
   it('deve finalizar localmente quando iFood já estiver concluído', async () => {
+    jest.spyOn(service as any, 'simpleIfoodWorkflow').mockReturnValue(false);
+    deliveryRepository.updateOne.mockResolvedValue({ matchedCount: 1 });
     ifoodOrderLinkService.findByDeliveryId.mockResolvedValue({
       ifoodOrderId: 'ifood-5',
       merchantId: 'merchant-5',
@@ -622,6 +637,8 @@ describe('DeliveryService', () => {
   });
 
   it('deve finalizar localmente sem DELIVERY_DROP_CODE_REQUESTED quando iFood já estiver concluído', async () => {
+    jest.spyOn(service as any, 'simpleIfoodWorkflow').mockReturnValue(false);
+    deliveryRepository.updateOne.mockResolvedValue({ matchedCount: 1 });
     ifoodOrderLinkService.findByDeliveryId.mockResolvedValue({
       ifoodOrderId: 'ifood-7',
       merchantId: 'merchant-7',
@@ -689,8 +706,8 @@ describe('DeliveryService', () => {
     expect(where.finishedAt).toBeUndefined();
     expect(where.updatedAt).toBeUndefined();
     expect(where.createdAt).toEqual({
-      $gte: new Date('2026-06-23T00:00:00.000Z'),
-      $lte: new Date('2026-06-23T23:59:59.999Z'),
+      $gte: new Date(2026, 5, 23),
+      $lte: new Date(2026, 5, 23, 23, 59, 59, 999),
     });
     expect(where.status).toEqual({ $in: [StatusDelivery.FINISHED] });
   });
@@ -997,10 +1014,9 @@ describe('DeliveryService', () => {
         userRepository.findOneBy.mockImplementation(async ({ id }) =>
           id === 'motoboy-2' ? newMotoboy : admin,
         );
-        deliveryRepository.findOneByOrFail.mockResolvedValue({
-          ...assignedDelivery,
-          motoboy: newMotoboy,
-        });
+        deliveryRepository.findOneByOrFail
+          .mockResolvedValueOnce(assignedDelivery)
+          .mockResolvedValue({ ...assignedDelivery, motoboy: newMotoboy });
 
         await expect(
           service.updateDelivery(

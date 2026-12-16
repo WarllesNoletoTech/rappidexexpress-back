@@ -8,6 +8,7 @@ export function auditCreditBalance(company: {ifoodOrdersReleased?:number; ifoodO
 export interface AuditDelivery {
   id:string; ifoodOrderId?:string; ifoodMerchantId?:string; ifoodDisplayId?:string; status:string;
   ifoodDriverHandoffReview?:boolean;
+  ifoodLocalConfirmedAt?:Date;
   ifoodClosedWithoutDelivery?:boolean; ifoodLogisticsDetached?:boolean;
   ifoodStatus?:string; ifoodWorkflowAction?:string; ifoodWorkflowActionState?:string;
   ifoodCancellationPending?:boolean; ifoodFinalizationPending?:boolean; ifoodCancellationRefundPending?:boolean;
@@ -53,5 +54,5 @@ export function auditDelivery(row:AuditDelivery, credits:AuditCredit[], links:Au
   const charge=row.establishmentDeliveryCharge, payout=row.motoboyDeliveryFee;
   const validFee=row.feeResolutionStatus!=='PENDING'&&money(charge)&&money(payout)&&payout<=charge;
   if (!validFee&&!closedOutside&&!row.ifoodLogisticsDetached) issues.push('Tarifa ou repasse pendente/inconsistente');
-  return {id:row.id,orderId,displayId:row.ifoodDisplayId||orderId,merchantId:row.ifoodMerchantId||'',status:closedOutside?'CONCLUIDO_IFOOD_SEM_CORRIDA':row.status,externalStatus:external,action:row.ifoodWorkflowAction||'',createdAt:row.createdAt,issues,consumed:hasConsume,refunded:hasRefund,charge:validFee?charge:null,payout:validFee?payout:null,finished,manualFinished:!!row.manualFinishedAt};
+  return {id:row.id,orderId,displayId:row.ifoodDisplayId||orderId,merchantId:row.ifoodMerchantId||'',status:closedOutside?'CONCLUIDO_IFOOD_SEM_CORRIDA':row.status,externalStatus:external,action:row.ifoodWorkflowAction||'',createdAt:row.createdAt,issues,consumed:hasConsume,refunded:hasRefund,charge:validFee?charge:null,payout:validFee?payout:null,finished,manualFinished:!!row.manualFinishedAt,localConfirmation:!!row.ifoodLocalConfirmedAt};
 }

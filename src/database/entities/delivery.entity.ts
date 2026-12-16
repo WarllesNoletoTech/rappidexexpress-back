@@ -131,6 +131,15 @@ export class DeliveryEntity {
   ifoodStatus?: string;
 
   @Column({ nullable: true })
+  ifoodEarlyConclusionAt?: Date;
+
+  @Column({ nullable: true })
+  ifoodLocalConfirmedAt?: Date;
+
+  @Column({ nullable: true })
+  ifoodLocalConfirmedBy?: string;
+
+  @Column({ nullable: true })
   externalStatus?: string;
 
   @Column({ nullable: true })

@@ -1,3 +1,4 @@
+import { localNextAfterConclusion } from '../ifood-local-trip';
 import { Expose, plainToClass } from 'class-transformer';
 import {
   PaymentType,
@@ -125,6 +126,9 @@ export class DeliveryResult {
 
   @Expose()
   ifoodStatus?: string;
+
+  @Expose()
+  ifoodLocalNextStatus?: StatusDelivery | null;
 
   @Expose()
   ifoodLogisticsDetached?: boolean;
@@ -276,7 +280,8 @@ export class DeliveryResult {
       DeliveryResult,
       {
         ...delivery,
-        isIfoodOrder: (delivery as any).isIfoodOrder ?? false,
+        isIfoodOrder: Boolean(delivery.ifoodOrderId || (delivery as any).isIfoodOrder),
+        ifoodLocalNextStatus: localNextAfterConclusion(delivery),
         ifoodOrderId: (delivery as any).ifoodOrderId ?? null,
         ifoodDisplayId: (delivery as any).ifoodDisplayId ?? null,
         orderLocator: (delivery as any).orderLocator ?? null,
