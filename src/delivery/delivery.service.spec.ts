@@ -902,6 +902,70 @@ describe('DeliveryService', () => {
       },
     );
 
+    it('mantém horários separados ao atribuir antes de liberar', async () => {
+      const shopkeeper = { id: 'shop-1', type: UserType.SHOPKEEPER, cityId };
+      const motoboy = { id: 'motoboy-1', type: UserType.MOTOBOY, cityId };
+      const createdAt = new Date('2026-12-16T18:00:00Z');
+      let row = {
+        ...assignedDelivery,
+        status: StatusDelivery.AWAITING_RELEASE,
+        motoboy: null,
+        createdAt,
+      };
+      userRepository.findOneBy.mockImplementation(async ({ id }) =>
+        id === motoboy.id ? motoboy : shopkeeper,
+      );
+      deliveryRepository.findOneOrFail.mockImplementation(async () => row);
+      deliveryRepository.findOneByOrFail.mockImplementation(async () => row);
+      deliveryRepository.updateOne.mockImplementation(async (_, { $set }) => {
+        row = { ...row, ...$set };
+        return { matchedCount: 1 };
+      });
+
+      const waiting = await service.updateDelivery(row.id, { motoboyId: motoboy.id }, shopkeeper as any);
+      expect(waiting).toMatchObject({
+        status: StatusDelivery.AWAITING_RELEASE,
+        createdAt,
+        assignedAt: expect.any(Date),
+        releasedAt: null,
+        onCoursedAt: null,
+      });
+
+      const released = await service.releaseDelivery(row.id, shopkeeper as any);
+      expect(released).toMatchObject({
+        status: StatusDelivery.ONCOURSE,
+        createdAt,
+        assignedAt: waiting.assignedAt,
+        releasedAt: expect.any(Date),
+        onCoursedAt: released.releasedAt,
+      });
+    });
+
+    it('registra a espera do código sem alterar a chegada ao destino em eventos repetidos', async () => {
+      const arrivedAtDestinationAt = new Date('2026-12-16T18:30:00Z');
+      let row = {
+        ...assignedDelivery,
+        status: StatusDelivery.ARRIVED_AT_DESTINATION,
+        arrivedAtDestinationAt,
+      };
+      deliveryRepository.findOne.mockImplementation(async () => row);
+      deliveryRepository.findOneByOrFail.mockImplementation(async () => row);
+      deliveryRepository.updateOne.mockImplementation(async (_, { $set }) => {
+        row = { ...row, ...$set };
+        return { matchedCount: 1 };
+      });
+      const event = { code: 'DDCR', verifiedSource: 'POLLING', createdAt: '2026-12-16T21:31:00Z' };
+
+      await service.updateExternalIfoodStatus('ifood-1', event);
+      expect(row).toMatchObject({
+        status: StatusDelivery.AWAITING_CODE,
+        arrivedAtDestinationAt,
+        awaitingCodeAt: expect.any(Date),
+      });
+      await service.updateExternalIfoodStatus('ifood-1', event);
+      expect(deliveryRepository.updateOne.mock.calls[1][1].$set).not.toHaveProperty('awaitingCodeAt');
+    });
+
     it('permite liberar com o ID do MESMO motoboy salvo', async () => {
       const shopkeeper = { id: 'shop-1', type: UserType.SHOPKEEPERADMIN, cityId };
       const waiting = { ...assignedDelivery, status: StatusDelivery.AWAITING_RELEASE };

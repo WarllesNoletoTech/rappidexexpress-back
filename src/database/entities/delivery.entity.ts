@@ -121,6 +121,9 @@ export class DeliveryEntity {
   @Column()
   onCoursedAt: Date;
 
+  @Column({ nullable: true })
+  assignedAt?: Date;
+
   @Column()
   collectedAt: Date;
 
@@ -235,8 +238,14 @@ export class DeliveryEntity {
   @Column({ nullable: true })
   arrivedAtDestinationAt?: Date;
 
+  @Column({ nullable: true })
+  awaitingCodeAt?: Date;
+
   @Column()
   finishedAt: Date;
+
+  @Column({ nullable: true })
+  canceledAt?: Date;
 
   @Column({ nullable: true })
   ifoodLogisticsDetached?: boolean;

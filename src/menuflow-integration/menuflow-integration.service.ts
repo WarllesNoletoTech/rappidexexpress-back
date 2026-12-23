@@ -315,7 +315,7 @@ export class MenuFlowIntegrationService {
 
     if (delivery.motoboy?.id || ![StatusDelivery.AWAITING_RELEASE, StatusDelivery.PENDING].includes(delivery.status)) return { found: true, cancelled: false, locked: true, status: delivery.status };
     const now = addHours(new Date(), -3);
-    const result = await this.deliveries.updateOne({ id: delivery.id, source: 'MENU_FLOW', status: delivery.status, isActive: true, motoboy: null, motoboyId: null, deliveryManId: null, assignedTo: null, courierId: null } as any, { $set: { status: StatusDelivery.CANCELED, isActive: false, finishedAt: now, updatedAt: now, menuFlowSyncPending: true } } as any);
+    const result = await this.deliveries.updateOne({ id: delivery.id, source: 'MENU_FLOW', status: delivery.status, isActive: true, motoboy: null, motoboyId: null, deliveryManId: null, assignedTo: null, courierId: null } as any, { $set: { status: StatusDelivery.CANCELED, isActive: false, finishedAt: now, canceledAt: now, updatedAt: now, menuFlowSyncPending: true } } as any);
     if (!result.matchedCount) {
       const current = await this.findMenuFlowDelivery(menuFlowOrderId);
       if (current?.status === StatusDelivery.CANCELED) return { found: true, cancelled: true, deliveryId: current.id };

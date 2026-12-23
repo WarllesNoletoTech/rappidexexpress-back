@@ -119,6 +119,12 @@ export class DeliveryResult {
   onCoursedAt: Date;
 
   @Expose()
+  releasedAt?: Date;
+
+  @Expose()
+  assignedAt?: Date;
+
+  @Expose()
   collectedAt: Date;
 
   @Expose()
@@ -176,7 +182,13 @@ export class DeliveryResult {
   arrivedAtDestinationAt?: Date;
 
   @Expose()
+  awaitingCodeAt?: Date;
+
+  @Expose()
   finishedAt: Date;
+
+  @Expose()
+  canceledAt?: Date;
 
   @Expose()
   createdAt: Date;
@@ -323,6 +335,15 @@ export class DeliveryResult {
         externalStatus: (delivery as any).externalStatus,
         logisticsStatus: (delivery as any).logisticsStatus,
         finishedAt: delivery.finishedAt,
+        // O Menu Flow registrava o cancelamento nos dois campos antes de canceledAt.
+        canceledAt: delivery.canceledAt ?? (
+          delivery.status === StatusDelivery.CANCELED &&
+          delivery.source === 'MENU_FLOW' &&
+          delivery.finishedAt &&
+          new Date(delivery.finishedAt).getTime() === new Date(delivery.updatedAt).getTime()
+            ? delivery.finishedAt
+            : undefined
+        ),
         motoboyId: delivery.motoboy ? delivery.motoboy.id : null,
         motoboyName: delivery.motoboy ? delivery.motoboy.name : null,
         motoboyPhone: delivery.motoboy ? delivery.motoboy.phone : null,
