@@ -2067,13 +2067,19 @@ export class DeliveryService implements OnModuleInit {
       };
     }
 
+    const dateForUse = addHours(new Date(), -3);
+    if (motoboyFinded && motoboyFinded.id !== deliveryFinded.motoboy?.id) {
+      // A atribuição pode acontecer antes de a corrida ser liberada.
+      changedDelivery.assignedAt = dateForUse;
+    }
+
     if (normalizedMotoboyId && !deliveryData.status) {
       const canAutoAssignStatus =
         deliveryFinded.status === StatusDelivery.PENDING;
 
       if (canAutoAssignStatus) {
         changedDelivery.status = StatusDelivery.ONCOURSE;
-        changedDelivery['onCoursedAt'] = addHours(new Date(), -3);
+        changedDelivery['onCoursedAt'] = dateForUse;
       }
     }
 
@@ -2096,20 +2102,29 @@ export class DeliveryService implements OnModuleInit {
     }
 
     if (deliveryData.status) {
-      const dateForUse = addHours(new Date(), -3);
+      const sameStatus = deliveryData.status === deliveryFinded.status;
       if (deliveryData.status === StatusDelivery.ONCOURSE) {
-        changedDelivery['onCoursedAt'] = dateForUse;
+        changedDelivery.onCoursedAt = (sameStatus && deliveryFinded.onCoursedAt) || dateForUse;
       } else if (deliveryData.status === StatusDelivery.ARRIVED_AT_STORE) {
-        changedDelivery['arrivedAtStoreAt'] = dateForUse;
+        changedDelivery.arrivedAtStoreAt = (sameStatus && deliveryFinded.arrivedAtStoreAt) || dateForUse;
       } else if (deliveryData.status === StatusDelivery.COLLECTED) {
-        changedDelivery['collectedAt'] = dateForUse;
+        changedDelivery.collectedAt = (sameStatus && deliveryFinded.collectedAt) || dateForUse;
       } else if (
         deliveryData.status === StatusDelivery.ARRIVED_AT_DESTINATION ||
         deliveryData.status === StatusDelivery.AWAITING_CODE
       ) {
-        changedDelivery['arrivedAtDestinationAt'] = dateForUse;
+        changedDelivery.arrivedAtDestinationAt = deliveryFinded.arrivedAtDestinationAt ?? dateForUse;
+        if (deliveryData.status === StatusDelivery.AWAITING_CODE && !sameStatus) {
+          changedDelivery.awaitingCodeAt = dateForUse;
+        }
       } else if (deliveryData.status === StatusDelivery.FINISHED) {
-        changedDelivery['finishedAt'] = dateForUse;
+        changedDelivery.finishedAt = (sameStatus && deliveryFinded.finishedAt) || dateForUse;
+      } else if (deliveryData.status === StatusDelivery.CANCELED && !sameStatus) {
+        changedDelivery.canceledAt = dateForUse;
+      }
+      if (deliveryFinded.status === StatusDelivery.AWAITING_RELEASE &&
+          [StatusDelivery.PENDING, StatusDelivery.ONCOURSE].includes(deliveryData.status)) {
+        changedDelivery.releasedAt = dateForUse;
       }
     }
 
@@ -2351,7 +2366,7 @@ export class DeliveryService implements OnModuleInit {
       collectedAt:delivery.collectedAt ?? null,arrivedAtDestinationAt:delivery.arrivedAtDestinationAt ?? null,
       ifoodWorkflowActionAt:delivery.ifoodWorkflowActionAt ?? null,
       $or:[{ifoodWorkflowLeaseUntil:null},{ifoodWorkflowLeaseUntil:{$lte:now}}]} as any,
-      {$set:{motoboy:this.withoutCreditMarkers(driver),updatedAt,ifoodDriverHandoffReview:review},
+      {$set:{motoboy:this.withoutCreditMarkers(driver),assignedAt:addHours(now,-3),updatedAt,ifoodDriverHandoffReview:review},
         $push:{ifoodDriverHandoffs:{fromDriverId:delivery.motoboy.id,toDriverId:driver.id,actorId:actor.id,at:now,externalReview:review,physicalHandoffConfirmed:physicalHandoffRequired,localStatus:delivery.status,externalStatus:delivery.ifoodStatus ?? null}}} as any);
     if (!result.matchedCount) throw new ConflictException('Entrega alterada ou sincronização em curso. Atualize o painel e tente novamente.');
     this.logger.warn(`TROCA_LOCAL_IFOOD deliveryId=${delivery.id} actor=${actor.id} before=${delivery.motoboy.id} after=${driver.id} externalReview=${review}`);
@@ -2562,6 +2577,7 @@ export class DeliveryService implements OnModuleInit {
         isActive: true,
         createdBy: user.id,
         onCoursedAt,
+        assignedAt: onCoursedAt,
         createdAt: addHours(new Date(), -3),
         updatedAt: addHours(new Date(), -3),
       });
@@ -2703,6 +2719,7 @@ export class DeliveryService implements OnModuleInit {
     }
 
     try {
+      const canceledAt = addHours(new Date(), -3);
       const cancelResult = await this.deliveryRepository.updateOne(
         {
           id: deliveryFinded.id,
@@ -2715,7 +2732,8 @@ export class DeliveryService implements OnModuleInit {
           $set: {
             status: StatusDelivery.CANCELED,
             isActive: false,
-            updatedAt: addHours(new Date(), -3),
+            canceledAt,
+            updatedAt: canceledAt,
             menuFlowSyncPending:
               deliveryFinded.source === 'MENU_FLOW'
                 ? true
@@ -2790,11 +2808,12 @@ export class DeliveryService implements OnModuleInit {
     }
     const code = 'CANCELLED';
     const ts = Date.parse(String(event?.createdAt||''));
+    const canceledAt = addHours(new Date(), -3);
     const result = await this.deliveryRepository.updateOne({ id: delivery.id, status: delivery.status, isActive: delivery.isActive, ifoodStatus:delivery.ifoodStatus ?? null,
       ifoodOrderId:orderId,ifoodMerchantId:event.merchantId,source:{$ne:'MENU_FLOW'},menuFlowOrderId:null } as any,
       { $set: { status: StatusDelivery.CANCELED, isActive: false, ifoodStatus: code, externalStatus: code,
         logisticsStatus: code, ...this.clearIfoodWorkflow(), ifoodCancellationRefundPending:true,
-        ifoodLastEventCode:'CAN',ifoodLastEventFullCode:'CANCELLED',...(Number.isFinite(ts)?{ifoodLastEventAt:new Date(ts)}:{}), updatedAt: addHours(new Date(), -3),
+        ifoodLastEventCode:'CAN',ifoodLastEventFullCode:'CANCELLED',...(Number.isFinite(ts)?{ifoodLastEventAt:new Date(ts)}:{}), canceledAt, updatedAt: canceledAt,
         observation: [delivery.observation, `Cancelamento iFood: ${code} | OrderId: ${orderId}`].filter(Boolean).join(' | ') } } as any);
     if (!result.modifiedCount) throw new ConflictException('Entrega mudou durante cancelamento iFood.');
     const updated = await this.deliveryRepository.findOneByOrFail({ id: delivery.id });
@@ -3435,7 +3454,6 @@ export class DeliveryService implements OnModuleInit {
 
     let motoboy = null;
     let nextStatus = StatusDelivery.PENDING;
-    let onCoursedAt = delivery.onCoursedAt ?? null;
 
     if (finalMotoboyId) {
       motoboy = await this.findOneUserById(finalMotoboyId);
@@ -3446,17 +3464,20 @@ export class DeliveryService implements OnModuleInit {
       this.ensureCityAccess(userFinded, motoboy.cityId);
 
       nextStatus = StatusDelivery.ONCOURSE;
-      onCoursedAt = delivery.onCoursedAt ?? addHours(new Date(), -3);
     }
 
+    const releasedAt = addHours(new Date(), -3);
     const releasePayload = this.buildPersistableDelivery({
       ...delivery,
       status: nextStatus,
       motoboy,
-      onCoursedAt,
-      releasedAt: addHours(new Date(), -3),
+      onCoursedAt: delivery.onCoursedAt ?? (motoboy ? releasedAt : null),
+      assignedAt: motoboy && finalMotoboyId !== motoboyIdAlreadySaved
+        ? releasedAt
+        : delivery.assignedAt,
+      releasedAt,
       releasedBy: userFinded.id,
-      updatedAt: addHours(new Date(), -3),
+      updatedAt: releasedAt,
       menuFlowSyncPending:
         delivery.source === 'MENU_FLOW' ? true : delivery.menuFlowSyncPending,
       menuFlowSyncError:
@@ -3558,7 +3579,8 @@ export class DeliveryService implements OnModuleInit {
       { $set: { ifoodStatus: externalCode, externalStatus: externalCode, logisticsStatus: externalCode,
         ifoodLastEventCode:event?.code || null, ifoodLastEventFullCode:event?.fullCode || null,
         ...(delivery.ifoodWorkflowV2 && this.ifoodProgressRank(externalCode)>0 ? {ifoodWorkflowRetryAt:new Date()} : {}),
-        ...(['DDCR','DELIVERY_DROP_CODE_REQUESTED'].includes(externalCode) && ['POLLING','WEBHOOK_VERIFIED'].includes(event?.verifiedSource) && delivery.status===StatusDelivery.ARRIVED_AT_DESTINATION ? {status:StatusDelivery.AWAITING_CODE} : {}),
+        ...(['DDCR','DELIVERY_DROP_CODE_REQUESTED'].includes(externalCode) && ['POLLING','WEBHOOK_VERIFIED'].includes(event?.verifiedSource) && delivery.status===StatusDelivery.ARRIVED_AT_DESTINATION
+          ? {status:StatusDelivery.AWAITING_CODE, awaitingCodeAt:addHours(new Date(),-3)} : {}),
         ...(Number.isFinite(timestamp) && (!delivery.ifoodLastEventAt || timestamp>=new Date(delivery.ifoodLastEventAt).getTime()) ? {ifoodLastEventAt:new Date(timestamp)} : {}) } } as any);
     if (!result.matchedCount) throw new ConflictException('Evento iFood concorrente; será reprocessado.');
     const updated = await this.deliveryRepository.findOneByOrFail({ id: delivery.id });
@@ -3737,9 +3759,11 @@ export class DeliveryService implements OnModuleInit {
       createdBy: data.createdBy ?? null,
       updatedAt: data.updatedAt ?? null,
       onCoursedAt: data.onCoursedAt ?? null,
+      assignedAt: data.assignedAt ?? null,
       collectedAt: data.collectedAt ?? null,
       arrivedAtStoreAt: data.arrivedAtStoreAt ?? null,
       arrivedAtDestinationAt: data.arrivedAtDestinationAt ?? null,
+      awaitingCodeAt: data.awaitingCodeAt ?? null,
       ifoodStatus: data.ifoodStatus ?? null,
       externalStatus: data.externalStatus ?? null,
       logisticsStatus: data.logisticsStatus ?? null,
@@ -3755,6 +3779,7 @@ export class DeliveryService implements OnModuleInit {
       releasedAt: data.releasedAt ?? null,
       releasedBy: data.releasedBy ?? null,
       finishedAt: data.finishedAt ?? null,
+      canceledAt: data.canceledAt ?? null,
       manualFinishedById: data.manualFinishedById ?? null,
       manualFinishedAt: data.manualFinishedAt ?? null,
       manualFinishedReason: data.manualFinishedReason ?? null,
@@ -3873,6 +3898,7 @@ export class DeliveryService implements OnModuleInit {
           status: StatusDelivery.PENDING,
           motoboy: null,
           onCoursedAt: null,
+          assignedAt: null,
           ifoodAssignDriverSynced: false,
           ifoodGoingToOriginSynced: false,
           updatedAt: rollbackAt,
