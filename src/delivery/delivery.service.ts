@@ -91,7 +91,6 @@ export class DeliveryService implements OnModuleInit {
   private ifoodDetachRunning = false;
   private ifoodDetachAfter = 0;
   private ifoodDetachCursor = '';
-  blockDeliverys = false;
   constructor(
     @InjectRepository(UserEntity)
     private readonly userRepository: MongoRepository<UserEntity>,
@@ -2023,31 +2022,11 @@ export class DeliveryService implements OnModuleInit {
       }
 
       if (normalizedMotoboyId) {
-        const where = {};
-        where['motoboy.id'] = userFinded.id;
-        where['isActive'] = true;
-        where['status'] = {
-          $in: [
-            StatusDelivery.PENDING,
-            StatusDelivery.ONCOURSE,
-            StatusDelivery.ARRIVED_AT_STORE,
-            StatusDelivery.COLLECTED,
-            StatusDelivery.ARRIVED_AT_DESTINATION,
-            StatusDelivery.AWAITING_CODE,
-          ],
-        };
-        where['establishment.cityId'] = userFinded.cityId;
-        where['ifoodOperationallyReleased'] = { $ne: true };
-
-        const deliveriesForMotoboy = await this.deliveryRepository.count(where);
-
-        // Usa a cidade da entrega, nunca um limite global compartilhado.
-        const deliveryCityId = deliveryFinded.establishment?.cityId || userFinded.cityId;
-        const maxDeliveries = await this.getMaxConcurrentDeliveriesForCity(deliveryCityId);
-        if (deliveriesForMotoboy >= maxDeliveries) {
-          throw new BadRequestException(
-            `Você não pode pegar mais do que ${maxDeliveries} solicitações nesta cidade.`,
-          );
+        // A capacidade é consultada apenas ao assumir uma nova entrega.
+        // Uma entrega já atribuída ao próprio motoboy não ocupa outra vaga.
+        if (deliveryFinded.motoboy?.id !== userFinded.id) {
+          const deliveryCityId = deliveryFinded.establishment?.cityId || userFinded.cityId;
+          await this.ensureMotoboyCapacity(userFinded.id, deliveryCityId);
         }
         motoboyFinded = userFinded;
       }
@@ -2441,16 +2420,6 @@ export class DeliveryService implements OnModuleInit {
     let deliveryStatus = status;
 
     if (
-      this.blockDeliverys &&
-      user.type !== UserType.ADMIN &&
-      user.type !== UserType.SUPERADMIN
-    ) {
-      throw new BadRequestException(
-        'Infelizmente as entregas foram encerradas por hoje.',
-      );
-    }
-
-    if (
       (userFinded.type === UserType.ADMIN ||
         userFinded.type === UserType.SUPERADMIN) &&
       deliveryData.establishmentId
@@ -2466,6 +2435,9 @@ export class DeliveryService implements OnModuleInit {
         'Estabelecimento sem cidade configurada. Verifique cityId/cityName.',
       );
     }
+
+    const regionCity = await this.findCityEntityById(establishment.cityId);
+    this.ensureCityAcceptsDeliveryRequests(regionCity, userFinded);
 
     const normalizedMotoboyId = this.normalizeMotoboyId(deliveryData.motoboyId);
 
@@ -2502,7 +2474,6 @@ export class DeliveryService implements OnModuleInit {
       deliveryStatus = StatusDelivery.AWAITING_RELEASE;
     }
 
-    const regionCity = await this.findCityEntityById(establishment.cityId);
     // A integração externa não deve deixar de receber pedidos por cadastro legado da cidade.
     const pricingSnapshot = regionCity
       ? this.regionsService.calculate(regionCity, establishment, addressNeighborhood, Boolean(ifoodOrderId))
@@ -3116,6 +3087,37 @@ export class DeliveryService implements OnModuleInit {
     return user;
   }
 
+  private ensureCityAcceptsDeliveryRequests(city: CityEntity | null, user: UserEntity) {
+    if (city?.deliveryRequestsBlocked === true && !this.isAdminOrSuperAdmin(user)) {
+      throw new BadRequestException('Infelizmente as entregas foram encerradas por hoje nesta cidade.');
+    }
+  }
+
+  private async ensureMotoboyCapacity(motoboyId: string, cityId: string) {
+    const maxDeliveries = await this.getMaxConcurrentDeliveriesForCity(cityId);
+    const deliveriesForMotoboy = await this.deliveryRepository.count({
+      'motoboy.id': motoboyId,
+      isActive: true,
+      status: {
+        $in: [
+          StatusDelivery.PENDING,
+          StatusDelivery.ONCOURSE,
+          StatusDelivery.ARRIVED_AT_STORE,
+          StatusDelivery.COLLECTED,
+          StatusDelivery.ARRIVED_AT_DESTINATION,
+          StatusDelivery.AWAITING_CODE,
+        ],
+      },
+      'establishment.cityId': cityId,
+      ifoodOperationallyReleased: { $ne: true },
+    } as any);
+    if (deliveriesForMotoboy >= maxDeliveries) {
+      throw new BadRequestException(
+        `Você não pode pegar mais do que ${maxDeliveries} solicitações nesta cidade.`,
+      );
+    }
+  }
+
   private normalizeMaxConcurrentDeliveries(value: number | undefined | null): number {
     return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 50
       ? value
@@ -3143,7 +3145,7 @@ export class DeliveryService implements OnModuleInit {
       throw new UnauthorizedException('Apenas administradores podem configurar entregas.');
     }
     if (!currentUser.cityId || !ObjectId.isValid(currentUser.cityId)) {
-      throw new BadRequestException('Selecione uma cidade na aba Cidades antes de configurar o limite.');
+      throw new BadRequestException('Selecione uma cidade na aba Cidades antes de configurar as entregas.');
     }
     return currentUser.cityId;
   }
@@ -3159,7 +3161,7 @@ export class DeliveryService implements OnModuleInit {
       cityId,
       cityName: city.name,
       amount: this.normalizeMaxConcurrentDeliveries(city.maxConcurrentDeliveries),
-      blockDeliverys: this.blockDeliverys,
+      blockDeliverys: city.deliveryRequestsBlocked === true,
     };
   }
 
@@ -3592,6 +3594,14 @@ export class DeliveryService implements OnModuleInit {
   }
 
   async changeConfigs(configs: ConfigsDto, user: UserRequest) {
+    // Nunca confie na cidade do token ou em uma cidade enviada pelo cliente.
+    // cityId no corpo apenas confirma qual cidade estava sendo exibida na tela.
+    const cityId = await this.getCurrentAdminCityId(user);
+    if (configs.cityId !== undefined && configs.cityId !== cityId) {
+      throw new ConflictException('A cidade selecionada mudou. Recarregue as configurações e tente novamente.');
+    }
+
+    const changes: { maxConcurrentDeliveries?: number; deliveryRequestsBlocked?: boolean } = {};
     if (configs.amountDeliverys !== undefined) {
       const textValue = String(configs.amountDeliverys).trim();
       const maxConcurrentDeliveries = Number(textValue);
@@ -3599,20 +3609,26 @@ export class DeliveryService implements OnModuleInit {
           maxConcurrentDeliveries < 1 || maxConcurrentDeliveries > 50) {
         throw new BadRequestException('Informe um limite inteiro entre 1 e 50 entregas.');
       }
-      const cityId = await this.getCurrentAdminCityId(user);
-      // Atualização pontual evita sobrescrever campos da cidade alterados por outro admin.
-      const result = await this.cityRepository.updateOne(
-        { _id: new ObjectId(cityId) },
-        { $set: { maxConcurrentDeliveries } },
-      );
-      if (!result.matchedCount) {
-        throw new BadRequestException('Cidade não encontrada para salvar o limite.');
-      }
+      changes.maxConcurrentDeliveries = maxConcurrentDeliveries;
     }
 
-    // Preserva o comportamento já existente do controle de bloqueio global.
-    if (configs.blockDeliverys) {
-      this.blockDeliverys = !this.blockDeliverys;
+    if (configs.blockDeliverys !== undefined) {
+      if (![true, false, 'true', 'false'].includes(configs.blockDeliverys)) {
+        throw new BadRequestException('Informe um valor válido para o bloqueio de entregas.');
+      }
+      // Salva o estado solicitado (inclusive false), em vez de alternar o global.
+      changes.deliveryRequestsBlocked = configs.blockDeliverys === true || configs.blockDeliverys === 'true';
+    }
+
+    if (!Object.keys(changes).length) {
+      throw new BadRequestException('Informe uma configuração de entregas para alterar.');
+    }
+    const result = await this.cityRepository.updateOne(
+      { _id: new ObjectId(cityId) },
+      { $set: changes },
+    );
+    if (!result.matchedCount) {
+      throw new BadRequestException('Cidade não encontrada para salvar as configurações.');
     }
 
     return {

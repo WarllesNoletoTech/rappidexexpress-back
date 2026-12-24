@@ -1,11 +1,16 @@
-import { IsOptional, IsString } from 'class-validator';
+import { IsIn, IsMongoId, IsOptional, IsString } from 'class-validator';
 
 export class ConfigsDto {
-  @IsString()
+  @IsMongoId()
   @IsOptional()
-  amountDeliverys: string;
+  cityId?: string;
 
   @IsString()
   @IsOptional()
-  blockDeliverys: string;
+  amountDeliverys?: string;
+
+  // Compatibilidade com clientes que enviam o valor booleano como string.
+  @IsIn([true, false, 'true', 'false'])
+  @IsOptional()
+  blockDeliverys?: boolean | 'true' | 'false';
 }
