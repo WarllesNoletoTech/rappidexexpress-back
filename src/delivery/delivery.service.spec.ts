@@ -1,4 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { ValidationPipe } from '@nestjs/common';
+import { ConfigsDto } from './dto/configs.dto';
 import { ObjectId } from 'mongodb';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { MenuFlowRouteService } from '../menuflow-integration/menuflow-route.service';
@@ -79,6 +81,7 @@ describe('DeliveryService', () => {
           provide: OrdersGateway,
           useValue: {
             emit: jest.fn(),
+            emitDeliveryCreated: jest.fn(),
             emitDeliveryUpdated: jest.fn(),
             emitDeliveryDeleted: jest.fn(),
           },
@@ -134,7 +137,7 @@ describe('DeliveryService', () => {
     cityRepository = module.get(getRepositoryToken(CityEntity));
   });
 
-  describe('limite simultâneo independente por cidade', () => {
+  describe('configurações de entregas independentes por cidade', () => {
     const cityA = new ObjectId().toHexString();
     const cityB = new ObjectId().toHexString();
     const adminA = { id: 'admin-A', type: UserType.ADMIN, cityId: cityA };
@@ -187,8 +190,84 @@ describe('DeliveryService', () => {
     });
 
     it('motoboy respeita o limite persistido da cidade da entrega', async () => {
-      expect(await (service as any).getMaxConcurrentDeliveriesForCity(cityA)).toBe(3);
-      expect(await (service as any).getMaxConcurrentDeliveriesForCity(cityB)).toBe(2);
+      deliveryRepository.count.mockResolvedValue(2);
+      await expect((service as any).ensureMotoboyCapacity('moto-A', cityA)).resolves.toBeUndefined();
+      await expect((service as any).ensureMotoboyCapacity('moto-B', cityB)).rejects.toThrow('2 solicitações');
+      expect(deliveryRepository.count).toHaveBeenCalledWith(expect.objectContaining({
+        'motoboy.id': 'moto-A', 'establishment.cityId': cityA, isActive: true,
+        ifoodOperationallyReleased: { $ne: true },
+      }));
+      expect(deliveryRepository.count).toHaveBeenCalledWith(expect.objectContaining({
+        'motoboy.id': 'moto-B', 'establishment.cityId': cityB,
+      }));
+    });
+
+    it('bloqueia e desbloqueia somente a cidade indicada, com estado persistente e idempotente', async () => {
+      const patch = { cityId: cityA, blockDeliverys: true };
+      await service.changeConfigs(patch, adminA as any);
+      await service.changeConfigs(patch, adminA as any);
+      expect(await service.findConfigs(adminA as any)).toMatchObject({ amount: 3, blockDeliverys: true });
+      expect(await service.findConfigs(adminB as any)).toMatchObject({ amount: 2, blockDeliverys: false });
+      await service.changeConfigs({ cityId: cityB, blockDeliverys: true, amountDeliverys: '5' }, adminB as any);
+      await service.changeConfigs({ cityId: cityA, blockDeliverys: false }, adminA as any);
+      expect(await service.findConfigs(adminA as any)).toMatchObject({ amount: 3, blockDeliverys: false });
+      expect(await service.findConfigs(adminB as any)).toMatchObject({ amount: 5, blockDeliverys: true });
+    });
+
+    it('não altera uma cidade diferente da do admin, nem a partir de uma tela antiga do superadmin', async () => {
+      await expect(service.changeConfigs({ cityId: cityB, blockDeliverys: true }, adminA as any)).rejects.toThrow('cidade selecionada mudou');
+      await expect(service.changeConfigs({ cityId: cityA, amountDeliverys: '5' }, superAdmin as any)).rejects.toThrow('cidade selecionada mudou');
+      expect(cityRepository.updateOne).not.toHaveBeenCalled();
+    });
+
+    it('não permite bloquear entregas sem uma cidade válida ou sem perfil administrativo real', async () => {
+      userRepository.findOneBy.mockResolvedValueOnce({ ...adminA, cityId: null });
+      await expect(service.changeConfigs({ blockDeliverys: true }, adminA as any)).rejects.toThrow('Selecione uma cidade');
+      userRepository.findOneBy.mockResolvedValueOnce({ ...adminA, type: UserType.SHOPKEEPER });
+      await expect(service.changeConfigs({ blockDeliverys: true }, adminA as any)).rejects.toThrow('Apenas administradores');
+      expect(cityRepository.updateOne).not.toHaveBeenCalled();
+    });
+
+    it('valida true e false no mesmo ValidationPipe usado pela API, sem converter false em true', async () => {
+      const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true,
+        transformOptions: { enableImplicitConversion: true } });
+      const metadata = { type: 'body' as const, metatype: ConfigsDto };
+      for (const value of [true, false, 'true', 'false']) {
+        const data = await pipe.transform({ cityId: cityA, blockDeliverys: value }, metadata);
+        await service.changeConfigs(data, adminA as any);
+        expect((await service.findConfigs(adminA as any)).blockDeliverys).toBe(value === true || value === 'true');
+      }
+      await expect(pipe.transform({ cityId: cityA, blockDeliverys: 'inválido' }, metadata)).rejects.toThrow();
+    });
+
+    it('nega novas solicitações de lojistas apenas na cidade bloqueada e preserva a exceção administrativa', async () => {
+      await service.changeConfigs({ cityId: cityA, blockDeliverys: true }, adminA as any);
+      const storeA = { id: 'store-A', type: UserType.SHOPKEEPER, cityId: cityA };
+      const storeB = { id: 'store-B', type: UserType.SHOPKEEPER, cityId: cityB };
+      userRepository.findOneBy.mockImplementation(({ id }) =>
+        Promise.resolve(({ 'store-A': storeA, 'store-B': storeB, 'admin-A': adminA } as any)[id] ?? null));
+      deliveryRepository.save.mockImplementation(async row => row);
+      jest.spyOn(service as any, 'notifyNewDeliveryInBackground').mockImplementation(() => {});
+      const input = { clientName: 'Cliente', clientPhone: '000', status: StatusDelivery.PENDING, value: '10', payment: 'PIX' } as any;
+      const options = { skipCreditConsumption: true };
+
+      await expect(service.createDelivery(input, storeA as any, options)).rejects.toThrow('encerradas por hoje nesta cidade');
+      expect(deliveryRepository.save).not.toHaveBeenCalled();
+      await expect(service.createDelivery(input, storeB as any, options)).resolves.toMatchObject({ establishmentCityId: cityB });
+      await expect(service.createDelivery({ ...input, establishmentId: storeA.id }, adminA as any, options)).resolves.toMatchObject({ establishmentCityId: cityA });
+      await service.changeConfigs({ cityId: cityA, blockDeliverys: false }, adminA as any);
+      await expect(service.createDelivery(input, storeA as any, options)).resolves.toMatchObject({ establishmentCityId: cityA });
+    });
+
+    it('nega a nova atribuição ao atingir o limite da cidade no fluxo real do motoboy', async () => {
+      const driver = { id: 'moto-A', type: UserType.MOTOBOY, cityId: cityA };
+      userRepository.findOneBy.mockResolvedValue(driver);
+      deliveryRepository.findOneOrFail.mockResolvedValue({ id: 'delivery-1', status: StatusDelivery.PENDING, isActive: true,
+        establishment: { id: 'store-A', cityId: cityA }, motoboy: null });
+      deliveryRepository.count.mockResolvedValue(3);
+      await expect(service.updateDelivery('delivery-1', { status: StatusDelivery.ONCOURSE, motoboyId: driver.id }, driver as any))
+        .rejects.toThrow('3 solicitações');
+      expect(deliveryRepository.updateOne).not.toHaveBeenCalled();
     });
   });
 

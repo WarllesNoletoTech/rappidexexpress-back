@@ -39,6 +39,10 @@ export class CityEntity {
   @Column({ nullable: true })
   maxConcurrentDeliveries?: number;
 
+  // Bloqueio de novas solicitações somente nesta cidade. Legado: desbloqueado.
+  @Column({ nullable: true })
+  deliveryRequestsBlocked?: boolean;
+
   @Column({ nullable: true })
   deliveryValue?: string;
 
