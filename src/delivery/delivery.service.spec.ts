@@ -5,6 +5,7 @@ import { ObjectId } from 'mongodb';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { MenuFlowRouteService } from '../menuflow-integration/menuflow-route.service';
 import { DeliveryService } from './delivery.service';
+import { IFOOD_PERFORMANCE_INDEXES } from './ifood-performance-indexes';
 import {
   CityEntity,
   DeliveryEntity,
@@ -59,6 +60,7 @@ describe('DeliveryService', () => {
             find: jest.fn(),
             save: jest.fn(),
             deleteOne: jest.fn(),
+            createCollectionIndex: jest.fn().mockResolvedValue('ok'),
             updateOne: jest.fn(),
             count: jest.fn(),
           },
@@ -135,6 +137,48 @@ describe('DeliveryService', () => {
     userRepository = module.get(getRepositoryToken(UserEntity));
     deliveryRepository = module.get(getRepositoryToken(DeliveryEntity));
     cityRepository = module.get(getRepositoryToken(CityEntity));
+  });
+
+  describe('índices MongoDB para consultas iFood', () => {
+    it('mantém os índices legados e cria os quatro índices de desempenho sem bloquear o startup', async () => {
+      let resolveBuild: (name: string) => void;
+      const firstBuild = new Promise<string>(resolve => { resolveBuild = resolve; });
+      const firstName = IFOOD_PERFORMANCE_INDEXES[0].options.name;
+      deliveryRepository.createCollectionIndex.mockImplementation((keys, options) =>
+        options.name === firstName ? firstBuild : Promise.resolve('ok'),
+      );
+
+      await service.onModuleInit();
+      expect(deliveryRepository.createCollectionIndex).toHaveBeenCalledWith(
+        { ifoodOrderId: 1, ifoodMerchantId: 1 },
+        expect.objectContaining({ name: 'IDX_DELIVERIES_IFOOD_ORDER_MERCHANT_UNIQUE', unique: true }),
+      );
+      expect(deliveryRepository.createCollectionIndex).toHaveBeenCalledWith(
+        IFOOD_PERFORMANCE_INDEXES[0].keys, IFOOD_PERFORMANCE_INDEXES[0].options,
+      );
+      expect(deliveryRepository.createCollectionIndex).not.toHaveBeenCalledWith(
+        IFOOD_PERFORMANCE_INDEXES[1].keys, IFOOD_PERFORMANCE_INDEXES[1].options,
+      );
+
+      resolveBuild('ok');
+      await new Promise<void>(resolve => setImmediate(resolve));
+      for (const index of IFOOD_PERFORMANCE_INDEXES) {
+        expect(deliveryRepository.createCollectionIndex).toHaveBeenCalledWith(index.keys, index.options);
+        expect(index.options.unique).not.toBe(true);
+      }
+    });
+
+    it('continua garantindo os demais índices mesmo se um novo índice falhar', async () => {
+      const firstName = IFOOD_PERFORMANCE_INDEXES[0].options.name;
+      deliveryRepository.createCollectionIndex.mockImplementation((keys, options) =>
+        options.name === firstName ? Promise.reject(new Error('index build failed')) : Promise.resolve('ok'),
+      );
+      await service.onModuleInit();
+      await new Promise<void>(resolve => setImmediate(resolve));
+
+      const last = IFOOD_PERFORMANCE_INDEXES[IFOOD_PERFORMANCE_INDEXES.length - 1];
+      expect(deliveryRepository.createCollectionIndex).toHaveBeenCalledWith(last.keys, last.options);
+    });
   });
 
   describe('configurações de entregas independentes por cidade', () => {

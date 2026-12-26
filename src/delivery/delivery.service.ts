@@ -50,6 +50,7 @@ import { OrdersGateway } from '../gateway/orders.gateway';
 import { MenuFlowStatusSyncService } from '../menuflow-integration/menuflow-status-sync.service';
 import { MenuFlowRouteService,routingKey } from '../menuflow-integration/menuflow-route.service';
 import { canonicalCompanyId,sameCompanyId } from '../menuflow-integration/company-id';
+import { IFOOD_PERFORMANCE_INDEXES, type DeliveryIndex } from './ifood-performance-indexes';
 
 type DashboardDateRange = {
   createdIn: string;
@@ -1109,10 +1110,15 @@ export class DeliveryService implements OnModuleInit {
 
   async onModuleInit() {
     await this.ensureDeliveryIndexes();
+    // New indexes can take time on a large delivery collection. Do not block
+    // application startup (Heroku boot timeout); existing indexes stay intact.
+    void this.ensureDeliveryIndexList(IFOOD_PERFORMANCE_INDEXES).catch(error => {
+      this.logger.error('Falha ao preparar índices de desempenho iFood.', error?.stack || error);
+    });
   }
 
   private async ensureDeliveryIndexes() {
-    const indexes = [
+    const indexes: DeliveryIndex[] = [
       { keys: { status: 1 }, options: { name: 'IDX_DELIVERIES_STATUS' } },
       {
         keys: { 'establishment.cityId': 1 },
@@ -1221,6 +1227,10 @@ export class DeliveryService implements OnModuleInit {
       },
     ];
 
+    await this.ensureDeliveryIndexList(indexes);
+  }
+
+  private async ensureDeliveryIndexList(indexes: readonly DeliveryIndex[]) {
     for (const index of indexes) {
       try {
         await this.deliveryRepository.createCollectionIndex(
